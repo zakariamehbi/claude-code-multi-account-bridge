@@ -650,14 +650,14 @@ def plan_sync(leaf_states):
 TEMP_PREFIX = ".bridge-tmp-"
 BACKUPS_DIRNAME = "backups"
 LOCK_FILENAME = "bridge.lock"
-BACKUPS_KEPT = 10
+BACKUPS_KEPT = 3
 # A full snapshot of a tree is ~100 MB on a real install and a busy day has
 # hundreds of runs that write, so a full copy per run kept only minutes of
 # history in the ring. One full snapshot per tree per day, plus, before every
 # run that writes, a copy of just the files that run overwrites or removes.
 FULL_BACKUP_INTERVAL = datetime.timedelta(hours=24)
 CHANGES_SUFFIX = "-changes"
-CHANGES_KEPT = 2000
+CHANGES_KEPT = 200
 STAMP_FORMAT = "%Y%m%dT%H%M%S%fZ"
 STAMP_RE = re.compile(r"^[0-9]{8}T[0-9]{12}Z$")
 

@@ -275,9 +275,9 @@ left exactly as it was.
 - **A backup precedes the first write of a run.** Once a day the whole tree
   (`claude-code-sessions`, or the Cowork tree) is copied to
   `~/.claude-code-multi-account-bridge/backups/<UTC timestamp>/`, keeping the
-  newest 10; every other run that writes copies just the files it is about to
+  newest 3; every other run that writes copies just the files it is about to
   overwrite or remove to `backups/<UTC timestamp>-changes/` (same relative
-  paths, newest 2000 kept), app-wide files included. Every copy keeps the file's
+  paths, newest 200 kept), app-wide files included. Every copy keeps the file's
   bytes and exact mtime. (A full copy per run was ~100 MB and kept only minutes
   of history on a busy day.) No backup is
   taken for a dry run, or when there is nothing to do. Anything this tool already
