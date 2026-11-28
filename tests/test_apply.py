@@ -1,5 +1,6 @@
 """apply_plan / sync_once against real synthetic trees under a temp dir."""
 
+import json
 import os
 import shutil
 import stat
@@ -90,7 +91,7 @@ class WriteTest(TreeCase):
 
         self.sync(execute=True)
 
-        merged = bridge.read_leaf(self.b).records[sid].parsed
+        merged = json.loads(bridge.read_leaf(self.b).records[sid].content)
         self.assertTrue(merged["isArchived"])
 
 
@@ -142,7 +143,7 @@ class UnparsableTest(TreeCase):
 
         entry = bridge.read_leaf(self.a).records[sid]
         self.assertIsNotNone(entry.parsed)
-        self.assertEqual(entry.parsed["title"], "good")
+        self.assertEqual(json.loads(entry.content)["title"], "good")
 
 
 class SymlinkTest(TreeCase):

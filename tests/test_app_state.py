@@ -163,7 +163,7 @@ class AppFilesTest(StateCase):
         self.assertEqual(self.read_json("claude_desktop_config.json")["preferences"][
             "coworkModelAutoFallbackByAccount"], {A: False, B: False})
 
-    def test_presets_union_by_id_and_a_delete_carries_across(self):
+    def test_presets_union_by_id_and_a_delete_stays_local(self):
         self.write_json("ccd-session-presets.json", {"byAccount": {
             A: {"presets": [{"id": "p1"}, {"id": "p2"}], "builtIns": {}},
             B: {"presets": [{"id": "p3"}], "builtIns": {}}}})
@@ -180,7 +180,7 @@ class AppFilesTest(StateCase):
         data = self.read_json("ccd-session-presets.json")
         for account in (A, B):
             self.assertEqual(sorted(p["id"] for p in data["byAccount"][account]["presets"]),
-                             ["p1", "p3"])
+                             ["p1", "p2", "p3"])
 
     def test_tool_toggles_are_merged_as_a_set(self):
         self.write_json("mcp-user-tool-toggles.json",
@@ -441,8 +441,8 @@ class AppFilesReviewTest(StateCase):
 
         self.assertEqual(self.fallback(), {A: True, B: True})
 
-    def test_a_preset_deleted_while_the_app_runs_stays_deleted(self):
-        """Review #5b."""
+    def test_a_preset_deleted_in_one_account_comes_back(self):
+        """Review #5b, reversed 2026-11-28: a missing preset is never a delete."""
         self.write_json("ccd-session-presets.json", {"byAccount": {
             A: {"presets": [{"id": "p1"}, {"id": "p2"}]},
             B: {"presets": [{"id": "p1"}, {"id": "p2"}]}}})
@@ -456,7 +456,7 @@ class AppFilesReviewTest(StateCase):
 
         for account in (A, B):
             self.assertEqual(self.read_json("ccd-session-presets.json")[
-                "byAccount"][account]["presets"], [{"id": "p1"}])
+                "byAccount"][account]["presets"], [{"id": "p1"}, {"id": "p2"}])
 
     def test_a_new_accounts_default_does_not_overwrite_the_others(self):
         """Review #6."""
@@ -489,3 +489,60 @@ class UnknownAccountTest(StateCase):
         self.assertEqual(bridge.held_back_leaves(self.root, [self.a, self.b],
                                                  app_running=True),
                          (self.a, self.b))
+
+
+
+class LivePresetsTest(StateCase):
+    """Environments reach every account while the app runs; nothing is deleted."""
+
+    def presets(self, account):
+        return sorted(p["id"] for p in self.read_json(
+            "ccd-session-presets.json")["byAccount"][account]["presets"])
+
+    def write_presets(self, a, b):
+        self.write_json("ccd-session-presets.json", {"byAccount": {
+            A: {"presets": [{"id": i} for i in a]},
+            B: {"presets": [{"id": i} for i in b]}}})
+
+    def test_presets_reach_every_account_while_the_app_runs(self):
+        self.set_active(B)
+        self.write_presets(["p1", "p2"], ["p3"])
+
+        plan, _, applied = self.sync_app(app_running=True)
+
+        self.assertEqual(applied["app_files_written"], 1)
+        for account in (A, B):
+            self.assertEqual(self.presets(account), ["p1", "p2", "p3"])
+
+    def test_a_stale_list_saved_by_the_app_deletes_nothing(self):
+        """2026-11-28: the app rewrote one account with 2 of its 20
+        environments and the bridge removed the other 18 everywhere."""
+        ids = ["p%d" % n for n in range(20)]
+        self.set_active(B)
+        self.write_presets(ids, ids)
+        self.sync_app(app_running=True)
+        self.write_presets(ids, ["p0", "p1"])
+
+        self.sync_app(app_running=True)
+        self.sync_app(app_running=False)
+
+        for account in (A, B):
+            self.assertEqual(self.presets(account), sorted(ids))
+
+    def test_a_held_config_change_survives_a_live_preset_write(self):
+        self.write_json("claude_desktop_config.json", {"preferences": {
+            "coworkModelAutoFallbackByAccount": {A: False, B: False}}})
+        self.write_presets(["p1"], ["p1"])
+        self.sync_app()
+        self.set_active(B)
+        self.write_json("claude_desktop_config.json", {"preferences": {
+            "coworkModelAutoFallbackByAccount": {A: True, B: False}}})
+        self.write_presets(["p1"], ["p1", "p2"])
+
+        plan, _, _ = self.sync_app(app_running=True)
+        self.assertEqual(plan.held_back, ("claude_desktop_config.json",))
+        self.assertEqual(self.presets(A), ["p1", "p2"])
+        self.sync_app(app_running=False)
+
+        self.assertEqual(self.read_json("claude_desktop_config.json")["preferences"][
+            "coworkModelAutoFallbackByAccount"], {A: True, B: True})

@@ -253,13 +253,18 @@ per-account state that is yours rather than the server's:
 | The Cowork tree | `local-agent-mode-sessions/<account>/<org>/` | the same records, tombstones, scheduled tasks and folders, when the tree exists |
 | Sidebar sections (pinned, routines, grouping, collapsed) | `claude_desktop_config.json` `dframe-code-sections` | one layout for every account/org |
 | Per-account UI flags and Cowork model fallback | `claude_desktop_config.json` | per key |
-| Session presets | `ccd-session-presets.json` | presets merged by `id`, newest `lastUsedAt` wins; deletes carry across |
+| Session presets (environments) | `ccd-session-presets.json` | union by `id`, newest `lastUsedAt` wins; written while the app runs; a delete stays in its account (delete it in each) |
 | MCP tool toggles | `mcp-user-tool-toggles.json` | merged as a set; removals carry across |
 
 The leaf folders follow the scheduled-tasks rule: the loaded account's folders
-wait until the app quits. The three app-wide files are rewritten whole by the
-running app, so **they are only written while the app is not running**
-(`held_back` on the `app files:` line), each one copied to
+wait until the app quits. `claude_desktop_config.json` and
+`mcp-user-tool-toggles.json` are rewritten whole by the running app, so **they
+are only written while the app is not running** (`held_back` on the `app files:`
+line). `ccd-session-presets.json` is written at once: the app re-reads it on
+every access and saves only the loaded account's key. A preset missing from one
+account never counts as deleted there: the app's window can save a stale list
+for the loaded account (it cut one account to 2 of its 20 environments once,
+and the bridge then removed the 18 everywhere). Each file is copied to
 `backups/<timestamp>/app-files/` first, keeping the file's own indentation.
 They carry no timestamps, so the account whose value changed since the last
 `--execute` run wins; with no change on record, the account the app last loaded

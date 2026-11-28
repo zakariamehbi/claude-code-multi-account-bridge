@@ -405,6 +405,11 @@ def _read_entries(state, entries):
             del table[session_id]
             continue
         item, reason = _read_entry(entry.path, parse=is_record, name=entry.name)
+        if item is not None and item.parsed is not None:
+            # The planner reads only these keys of a record; holding every
+            # record's full parsed tree cost ~1.2 GB per run.
+            item.parsed = {key: item.parsed[key] for key in RECORD_KEYS_USED
+                           if key in item.parsed}
         if item is None:
             # We hold a copy of this id we cannot read: block the id as well as
             # the path, so no other leaf's copy is written over it.
@@ -500,6 +505,7 @@ NO_ACTIVITY = float("-inf")
 # on. Only this one key is checked: `cliSessionId` is the CLI transcript id and
 # may legitimately differ from the record's session id.
 ID_FIELD = "id"
+RECORD_KEYS_USED = (ID_FIELD, "lastActivityAt")
 
 
 class Plan(collections.namedtuple(
@@ -1770,6 +1776,13 @@ APP_SCOPES = (
      "set"),
 )
 
+# Files safe to write while the app runs. The app keeps ccd-session-presets.json
+# in a store that stats the file on every read and re-parses it when its inode,
+# size or mtime changed, and saves by reading the file fresh and replacing only
+# the loaded account's key, so an outside write shows up at once (measured: the
+# New session picker listed the merged environments right after a write).
+LIVE_APP_FILES = ("ccd-session-presets.json",)
+
 AppFilesPlan = collections.namedtuple(
     "AppFilesPlan", "files writes changed held_back")
 
@@ -1849,13 +1862,12 @@ def _merge_values(values, base, merge_kind, active):
                 if item not in merged and item not in deleted:
                     merged.append(item)
         return merged
-    # presets: union the list by id, other keys from the winning value.
+    # presets: union the list by id, other keys from the winning value. A
+    # preset missing from one account is never read as a deletion: the app's
+    # window saves its whole in-memory list for the loaded account, and a stale
+    # one (2 of 20 environments, 2026-11-28) then wiped every other account.
+    # Delete an environment in each account instead.
     deleted = set()
-    for key, (_, value) in values.items():
-        known = base.get(key + "\nitems")
-        if isinstance(known, list):
-            deleted |= set(known) - {p.get("id") for p in value.get("presets", [])
-                                     if isinstance(p, dict)}
     merged = dict(values[winner_key][1])
     by_id = {}
     order = []
@@ -1918,10 +1930,12 @@ def plan_app_files(files, accounts, account_orgs, base, active=None,
     uuids that have at least one leaf; account_orgs: (account, org) pairs.
 
     Returns the new bytes for every file that changes; while the app runs they
-    are counted as held back instead.
+    are counted as held back instead, except LIVE_APP_FILES.
     """
     new_data = {name: json.loads(entry.content.decode("utf-8"))
                 for name, entry in files.items()}
+    live = set(LIVE_APP_FILES) if app_running else set()
+    held = set()
     changed = []
     for scope, name, path, key_kind, merge_kind in APP_SCOPES:
         if name not in new_data:
@@ -1942,13 +1956,12 @@ def plan_app_files(files, accounts, account_orgs, base, active=None,
                     node[key] = merged
                     changed.append((scope, key))
     writes = []
-    held = []
     for name, entry in sorted(files.items()):
         original = json.loads(entry.content.decode("utf-8"))
         if new_data[name] == original:
             continue
-        if app_running:
-            held.append(name)
+        if app_running and name not in live:
+            held.add(name)
             continue
         text = json.dumps(new_data[name], indent=_json_indent(entry.content),
                           ensure_ascii=False)
@@ -1957,7 +1970,7 @@ def plan_app_files(files, accounts, account_orgs, base, active=None,
         writes.append(Write(entry.name, text.encode("utf-8"), now_ns or 0,
                             "merged", "app-file", (entry.mtime_ns, entry.digest)))
     return AppFilesPlan(files=tuple(sorted(files)), writes=tuple(writes),
-                        changed=tuple(changed), held_back=tuple(held))
+                        changed=tuple(changed), held_back=tuple(sorted(held)))
 
 
 def app_files_base(files, accounts, account_orgs):
@@ -2005,15 +2018,25 @@ def gather_app_files(user_data, leaves, state_dir, app_running=None):
         for write in plan.writes))
 
 
-def save_app_files_base(user_data, leaves, state_dir):
+def save_app_files_base(user_data, leaves, state_dir, keep=()):
+    """keep: files whose changes are still held back; their scopes keep the
+    saved base, so the next run still sees those changes as changes."""
     files = {}
     for name in sorted({scope[1] for scope in APP_SCOPES}):
         entry = read_app_file(user_data, name)
         if entry is not None:
             files[name] = entry
     accounts, pairs = _accounts_and_orgs(leaves)
-    save_state_json(state_dir, APP_FILES_BASE_FILENAME,
-                    app_files_base(files, accounts, pairs))
+    base = app_files_base(files, accounts, pairs)
+    if keep:
+        old = load_state_json(state_dir, APP_FILES_BASE_FILENAME)
+        for scope, name, _, _, _ in APP_SCOPES:
+            if name in keep:
+                if scope in old:
+                    base[scope] = old[scope]
+                else:
+                    base.pop(scope, None)
+    save_state_json(state_dir, APP_FILES_BASE_FILENAME, base)
 
 
 def format_app_counts(app_plan):
@@ -2468,7 +2491,9 @@ def sync_app_files(user_data, leaves, state_dir, execute=False, app_running=None
     for write in plan.writes:
         _apply_write(write, applied, "app_files_written")
     if not (applied["skipped"] or applied["errors"]):
-        save_app_files_base(user_data, leaves, state_dir)
+        written = {os.path.basename(write.dest) for write in plan.writes}
+        save_app_files_base(user_data, leaves, state_dir,
+                            keep=set(plan.held_back) - written)
     return plan, backup, applied
 
 
