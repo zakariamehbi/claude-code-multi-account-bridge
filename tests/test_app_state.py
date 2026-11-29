@@ -546,3 +546,91 @@ class LivePresetsTest(StateCase):
 
         self.assertEqual(self.read_json("claude_desktop_config.json")["preferences"][
             "coworkModelAutoFallbackByAccount"], {A: True, B: True})
+
+
+def _env(preset_id, cwd, used, kind="local"):
+    return {"id": preset_id, "name": preset_id, "lastUsedAt": used,
+            "target": {"kind": kind, "cwd": cwd}}
+
+
+class LocalStoragePresetsTest(unittest.TestCase):
+    """The app's window shows the Local Storage list, not the file: it reads
+    the file once per account and then only writes it (2026-11-29: the file
+    held 22 environments for both accounts, the picker showed 2)."""
+
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="bridge-test-")
+        self.addCleanup(shutil.rmtree, self.base, True)
+
+    def stored(self, presets):
+        return {"state": {"presets": presets, "fileMirrored": True,
+                          "placeDefaults": {"x": 1}}, "version": 4}
+
+    def test_every_account_gets_the_union_by_folder(self):
+        here = self.base
+        stored = {A: self.stored([_env("a1", here, 5)]),
+                  B: self.stored([_env("b1", here + "/", 9),
+                                  _env("b2", "/root/x", 1, kind="ssh")])}
+
+        writes = bridge.plan_local_storage_presets(stored, [])
+
+        self.assertEqual(sorted(writes), [A])  # B already has both places
+        state = writes[A]["state"]
+        self.assertEqual([p["id"] for p in state["presets"]], ["b1", "b2"])
+        self.assertTrue(state["fileMirrored"])
+        self.assertEqual(state["placeDefaults"], {"x": 1})
+
+    def test_the_file_feeds_the_union_and_a_second_run_writes_nothing(self):
+        stored = {A: self.stored([]), B: self.stored([])}
+        writes = bridge.plan_local_storage_presets(
+            stored, [[_env("f1", self.base, 1)]])
+        self.assertEqual(len(writes[A]["state"]["presets"]), 1)
+        self.assertEqual(bridge.plan_local_storage_presets(writes, []), {})
+
+    def test_a_gone_folder_stays_with_its_account_only(self):
+        gone = os.path.join(self.base, "renamed-away")
+        stored = {A: self.stored([_env("old", gone, 1)]), B: self.stored([])}
+        self.assertEqual(bridge.plan_local_storage_presets(stored, []), {})
+
+    def test_text_round_trips_in_both_chromium_encodings(self):
+        for text in ('{"name":"café"}', '{"name":"☃"}'):
+            encoded = bridge.encode_local_storage(text)
+            self.assertEqual(bridge.decode_local_storage(encoded), text)
+
+    @unittest.skipUnless(bridge.leveldb_library(), "no LevelDB library")
+    def test_sync_writes_local_storage_only_while_the_app_is_quit(self):
+        user_data = os.path.join(self.base, "Claude")
+        directory = os.path.join(user_data, bridge.LOCAL_STORAGE_DIR)
+        os.makedirs(directory)
+        prefix = bridge.LOCAL_STORAGE_ORIGIN + bridge.LOCAL_STORAGE_PRESETS.encode()
+        import ctypes
+        lib = ctypes.CDLL(bridge.leveldb_library())
+        lib.leveldb_options_create.restype = ctypes.c_void_p
+        lib.leveldb_options_set_create_if_missing.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
+        lib.leveldb_open.restype = ctypes.c_void_p
+        lib.leveldb_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                     ctypes.POINTER(ctypes.c_char_p)]
+        lib.leveldb_close.argtypes = [ctypes.c_void_p]
+        options = lib.leveldb_options_create()
+        lib.leveldb_options_set_create_if_missing(options, 1)
+        handle = lib.leveldb_open(options, directory.encode(), ctypes.byref(ctypes.c_char_p()))
+        lib.leveldb_close(handle)
+        db = bridge.LevelDB(directory, bridge.leveldb_library())
+        for account, presets in ((A, [_env("a1", self.base, 1)]), (B, [])):
+            db.put(prefix + account.encode(), bridge.encode_local_storage(
+                json.dumps(self.stored(presets))))
+        db.close()
+        state_dir = os.path.join(self.base, "state")
+
+        plan, _ = bridge.sync_local_storage_presets(user_data, state_dir,
+                                                    execute=True, app_running=True)
+        self.assertTrue(plan.held_back)
+        plan, backup = bridge.sync_local_storage_presets(user_data, state_dir,
+                                                         execute=True, app_running=False)
+
+        self.assertEqual(plan.writes, 1)
+        self.assertTrue(backup)
+        db = bridge.LevelDB(directory, bridge.leveldb_library())
+        stored = bridge.read_local_storage_presets(db)
+        db.close()
+        self.assertEqual([p["id"] for p in stored[B]["state"]["presets"]], ["a1"])

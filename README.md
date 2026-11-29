@@ -255,6 +255,7 @@ per-account state that is yours rather than the server's:
 | Per-account UI flags and Cowork model fallback | `claude_desktop_config.json` | per key |
 | Session presets (environments) | `ccd-session-presets.json` | union by `id`, newest `lastUsedAt` wins; written while the app runs; a delete stays in its account (delete it in each) |
 | MCP tool toggles | `mcp-user-tool-toggles.json` | merged as a set; removals carry across |
+| Environments the window shows | Local Storage `persisted.ccd-session-presets.<account>` | union by target folder, newest `lastUsedAt` wins; only while the app is quit; needs `brew install leveldb` |
 
 The leaf folders follow the scheduled-tasks rule: the loaded account's folders
 wait until the app quits. `claude_desktop_config.json` and
@@ -270,6 +271,15 @@ They carry no timestamps, so the account whose value changed since the last
 `--execute` run wins; with no change on record, the account the app last loaded
 wins. Only the keys listed above are touched; every other key in those files is
 left exactly as it was.
+
+The app's window reads `ccd-session-presets.json` only the first time an
+account loads; after that it shows its own copy in Local Storage (a LevelDB the
+running app locks) and only writes the file. So the environments an account
+picks up from another one appear after the app is quit once: the bridge merges
+every account's list (and the file's) into each account's Local Storage key,
+after copying the LevelDB to `backups/<timestamp>-changes/`. A local
+environment whose folder no longer exists stays with its own account. The
+`local storage environments:` line shows `held_back` while the app runs.
 
 ## Safety
 

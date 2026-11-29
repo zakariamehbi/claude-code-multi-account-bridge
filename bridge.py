@@ -2497,6 +2497,249 @@ def sync_app_files(user_data, leaves, state_dir, execute=False, app_running=None
     return plan, backup, applied
 
 
+# The app's window keeps each account's environments in its own Local Storage
+# (a LevelDB under "Local Storage/leveldb"), key
+# "persisted.ccd-session-presets.<account>". It reads ccd-session-presets.json
+# once, the first time an account loads (then sets fileMirrored), and from then
+# on only writes the file. So the picker shows the Local Storage list, and the
+# only way to give an account another account's environments is to merge them
+# into that key while the app is quit (LevelDB takes an exclusive lock).
+LOCAL_STORAGE_DIR = os.path.join("Local Storage", "leveldb")
+LOCAL_STORAGE_ORIGIN = b"_https://claude.ai\x00\x01"
+LOCAL_STORAGE_PRESETS = "persisted.ccd-session-presets."
+LEVELDB_LIBRARIES = ("/opt/homebrew/opt/leveldb/lib/libleveldb.dylib",
+                     "/usr/local/opt/leveldb/lib/libleveldb.dylib")
+
+LocalStoragePlan = collections.namedtuple(
+    "LocalStoragePlan", "accounts writes held_back unavailable")
+
+
+def preset_target_key(preset):
+    """What makes two environments the same place: the app's own test compares
+    the target, so the same folder saved under two ids is one environment."""
+    target = preset.get("target") if isinstance(preset, dict) else None
+    if not isinstance(target, dict):
+        return None
+    cwd = target.get("cwd")
+    if isinstance(cwd, str) and len(cwd) > 1:
+        cwd = cwd.rstrip("/")
+    return json.dumps([target.get("kind"), cwd, target.get("sshConfigId"),
+                       target.get("wslDistro")])
+
+
+def merge_preset_lists(lists):
+    """Union by target, the most recently used copy winning; newest first."""
+    by_target = {}
+    for presets in lists:
+        for preset in presets or ():
+            key = preset_target_key(preset)
+            if key is None or not isinstance(preset.get("id"), str):
+                continue
+            if key not in by_target or _last_used(preset) > _last_used(by_target[key]):
+                by_target[key] = preset
+    return sorted(by_target.values(), key=_last_used, reverse=True)
+
+
+def decode_local_storage(value):
+    """Chromium stores a string as 0x01 + Latin-1 or 0x00 + UTF-16LE."""
+    if value[:1] == b"\x01":
+        return value[1:].decode("latin-1")
+    if value[:1] == b"\x00":
+        return value[1:].decode("utf-16-le")
+    raise ValueError("unknown Local Storage encoding")
+
+
+def encode_local_storage(text):
+    try:
+        return b"\x01" + text.encode("latin-1")
+    except UnicodeEncodeError:
+        return b"\x00" + text.encode("utf-16-le")
+
+
+def local_folder_exists(preset):
+    target = preset.get("target") if isinstance(preset, dict) else None
+    if not isinstance(target, dict) or target.get("kind") != "local" or target.get("wslDistro"):
+        return True
+    return isinstance(target.get("cwd"), str) and os.path.isdir(target["cwd"])
+
+
+def plan_local_storage_presets(stored, file_lists, folder_exists=local_folder_exists):
+    """stored: {account: parsed Local Storage value}; file_lists: lists of
+    presets from ccd-session-presets.json. Returns {account: new value} for
+    every account whose list the merge changes."""
+    lists = [((value.get("state") or {}).get("presets") or [])
+             for value in stored.values()] + list(file_lists)
+    # A local environment whose folder is gone (a renamed project) is not
+    # handed to other accounts; the account that has it keeps it.
+    shared = merge_preset_lists([[p for p in presets if folder_exists(p)]
+                                 for presets in lists])
+    writes = {}
+    for account, value in stored.items():
+        state = value.get("state")
+        if not isinstance(state, dict):
+            continue
+        current = state.get("presets") or []
+        merged = merge_preset_lists([current, shared])
+        if ({preset_target_key(p) for p in current}
+                == {preset_target_key(p) for p in merged}):
+            continue
+        writes[account] = dict(value, state=dict(state, presets=merged))
+    return writes
+
+
+class LevelDB(object):
+    """The few calls of LevelDB's C API this needs, through ctypes."""
+
+    def __init__(self, path, library):
+        import ctypes
+        self._c = ctypes
+        lib = ctypes.CDLL(library)
+        ptr, size = ctypes.c_void_p, ctypes.c_size_t
+        for name, restype, argtypes in (
+                ("leveldb_options_create", ptr, []),
+                ("leveldb_options_destroy", None, [ptr]),
+                ("leveldb_open", ptr, [ptr, ctypes.c_char_p,
+                                       ctypes.POINTER(ctypes.c_char_p)]),
+                ("leveldb_close", None, [ptr]),
+                ("leveldb_readoptions_create", ptr, []),
+                ("leveldb_readoptions_destroy", None, [ptr]),
+                ("leveldb_writeoptions_create", ptr, []),
+                ("leveldb_writeoptions_destroy", None, [ptr]),
+                ("leveldb_writeoptions_set_sync", None, [ptr, ctypes.c_ubyte]),
+                ("leveldb_put", None, [ptr, ptr, ctypes.c_char_p, size,
+                                       ctypes.c_char_p, size,
+                                       ctypes.POINTER(ctypes.c_char_p)]),
+                ("leveldb_create_iterator", ptr, [ptr, ptr]),
+                ("leveldb_iter_destroy", None, [ptr]),
+                ("leveldb_iter_seek", None, [ptr, ctypes.c_char_p, size]),
+                ("leveldb_iter_valid", ctypes.c_ubyte, [ptr]),
+                ("leveldb_iter_next", None, [ptr]),
+                ("leveldb_iter_key", ptr, [ptr, ctypes.POINTER(size)]),
+                ("leveldb_iter_value", ptr, [ptr, ctypes.POINTER(size)]),
+                ("leveldb_free", None, [ptr])):
+            function = getattr(lib, name)
+            function.restype, function.argtypes = restype, argtypes
+        self._lib = lib
+        options = lib.leveldb_options_create()
+        error = ctypes.c_char_p()
+        self._db = lib.leveldb_open(options, path.encode("utf-8"), ctypes.byref(error))
+        lib.leveldb_options_destroy(options)
+        if error.value:
+            raise OSError(error.value.decode("utf-8", "replace"))
+
+    def items(self, prefix):
+        c, lib = self._c, self._lib
+        options = lib.leveldb_readoptions_create()
+        iterator = lib.leveldb_create_iterator(self._db, options)
+        size = c.c_size_t()
+        try:
+            lib.leveldb_iter_seek(iterator, prefix, len(prefix))
+            while lib.leveldb_iter_valid(iterator):
+                key = c.string_at(lib.leveldb_iter_key(iterator, c.byref(size)), size.value)
+                if not key.startswith(prefix):
+                    break
+                value = c.string_at(lib.leveldb_iter_value(iterator, c.byref(size)),
+                                    size.value)
+                yield key, value
+                lib.leveldb_iter_next(iterator)
+        finally:
+            lib.leveldb_iter_destroy(iterator)
+            lib.leveldb_readoptions_destroy(options)
+
+    def put(self, key, value):
+        c, lib = self._c, self._lib
+        options = lib.leveldb_writeoptions_create()
+        lib.leveldb_writeoptions_set_sync(options, 1)
+        error = c.c_char_p()
+        lib.leveldb_put(self._db, options, key, len(key), value, len(value),
+                        c.byref(error))
+        lib.leveldb_writeoptions_destroy(options)
+        if error.value:
+            raise OSError(error.value.decode("utf-8", "replace"))
+
+    def close(self):
+        if self._db:
+            self._lib.leveldb_close(self._db)
+            self._db = None
+
+
+def leveldb_library():
+    return next((path for path in LEVELDB_LIBRARIES if os.path.exists(path)), None)
+
+
+def read_local_storage_presets(db):
+    """{account: parsed value} of every per-account environments key."""
+    prefix = LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_PRESETS.encode("ascii")
+    stored = {}
+    for key, value in db.items(prefix):
+        account = key[len(prefix):].decode("latin-1")
+        if not is_uuid(account):
+            continue  # "<account>.<org>" keys hold the cloud (roaming) list
+        try:
+            parsed = json.loads(decode_local_storage(value))
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            stored[account.lower()] = parsed
+    return stored
+
+
+def sync_local_storage_presets(user_data, state_dir, execute=False, app_running=None):
+    """Merge every account's environments into each account's Local Storage
+    list. Only while the app is quit; returns (plan, backup or None)."""
+    if app_running is None:
+        app_running = app_is_running()
+    directory = os.path.join(user_data, LOCAL_STORAGE_DIR)
+    library = leveldb_library()
+    if not os.path.isdir(directory):
+        return LocalStoragePlan(0, 0, False, None), None
+    if library is None:
+        return LocalStoragePlan(0, 0, False, "no LevelDB library (brew install leveldb)"), None
+    if app_running:
+        return LocalStoragePlan(0, 0, True, None), None
+    file_lists = []
+    entry = read_app_file(user_data, "ccd-session-presets.json")
+    try:
+        parsed = json.loads(entry.content) if entry is not None else {}
+    except ValueError:
+        parsed = {}
+    by_account = parsed.get("byAccount") if isinstance(parsed, dict) else None
+    for value in (by_account or {}).values():
+        if isinstance(value, dict) and isinstance(value.get("presets"), list):
+            file_lists.append(value["presets"])
+    try:
+        db = LevelDB(directory, library)
+    except OSError as error:
+        return LocalStoragePlan(0, 0, False, "cannot open Local Storage: %s" % error), None
+    backup = None
+    try:
+        stored = read_local_storage_presets(db)
+        writes = plan_local_storage_presets(stored, file_lists)
+        plan = LocalStoragePlan(len(stored), len(writes), False, None)
+        if execute and writes:
+            paths = [os.path.join(directory, name) for name in os.listdir(directory)
+                     if name != "LOCK"]
+            backup = backup_changes(state_dir, user_data, paths)
+            if backup is None:
+                return plan._replace(unavailable="backup failed"), None
+            prefix = LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_PRESETS.encode("ascii")
+            for account, value in sorted(writes.items()):
+                text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                db.put(prefix + account.encode("ascii"), encode_local_storage(text))
+            backup = backup.path
+    finally:
+        db.close()
+    return plan, backup
+
+
+def format_local_storage_counts(plan):
+    if plan.unavailable:
+        return "unavailable (%s)" % plan.unavailable
+    if plan.held_back:
+        return "held_back (app running)"
+    return "accounts=%d writes=%d" % (plan.accounts, plan.writes)
+
+
 FINGERPRINT_FILENAME = "fingerprint.json"
 # The agent's two logs are opened by launchd, append-only; past this size the
 # run keeps their newest part (truncating in place is safe with O_APPEND).
@@ -2593,6 +2836,8 @@ def cmd_sync(args):
             leaves = [leaf for result in results for leaf in result.plan.leaves]
             app_plan, app_backup, app_applied = sync_app_files(
                 user_data, leaves, state_dir, execute=execute)
+            ls_plan, ls_backup = sync_local_storage_presets(
+                user_data, state_dir, execute=execute)
             if execute and quiet:
                 save_fingerprint(user_data, state_dir)
     except LockHeld as held:
@@ -2605,7 +2850,8 @@ def cmd_sync(args):
                      "to put the backups and lock file somewhere writable",
                      unusable.path, unusable.error)
         return 2
-    if quiet and not any(result.applied for result in results) and not app_applied:
+    if (quiet and not any(result.applied for result in results) and not app_applied
+            and not ls_backup and not ls_plan.unavailable):
         return 0
     mode = "execute" if execute else "dry-run"
     pending = False
@@ -2641,6 +2887,11 @@ def cmd_sync(args):
     if app_applied:
         print("applied: %s" % _format_applied(app_applied))
         failed = failed or bool(app_applied["errors"])
+    if ls_plan.accounts or ls_plan.held_back or ls_plan.unavailable:
+        print("local storage environments: %s" % format_local_storage_counts(ls_plan))
+        pending = pending or bool(ls_plan.writes)
+    if ls_backup:
+        print("backup: %s skipped=0" % ls_backup)
     if not execute and pending:
         print("nothing was written; re-run with --execute to apply this plan")
     return 1 if failed else 0
