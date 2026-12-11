@@ -161,7 +161,13 @@ The signed-in org's sidebar is also synced to claude.ai
 (`/api/claude_code/organizations/<org>/user_settings`) and the server copy
 wins there, so for that org make the sections in the app (sidebar tools or
 by hand) with the project's exact name: the mirror reuses a manual section
-with that name instead of adding its own. The section id is derived from the project id, and its name follows the
+with that name instead of adding its own.
+
+The sidebar hides a project's sessions (`remoteControlSpawn.projectThreadChild`)
+because claude.ai lists them under the project. Only the org that has the
+project keeps that mark; every other org's copy of the record drops it, so the
+sessions show (and fill the mirrored sections) there. Which org a project
+session belongs to is kept in `project-thread-homes.json` in the state dir. The section id is derived from the project id, and its name follows the
 project's newest session. A session you file elsewhere stays there;
 a mirrored section you delete comes back while its project has sessions. What
 each session belongs to never changes, so it is read once and kept in

@@ -249,3 +249,90 @@ def create_leveldb(directory):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProjectThreadMarkTest(unittest.TestCase):
+    """Only the org that has the project keeps the session's project mark:
+    the sidebar hides marked sessions, so elsewhere it must go (2026-12-11:
+    the mirrored sections on claude2 showed empty)."""
+
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="bridge-test-")
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.state_dir = os.path.join(self.base, "state")
+        self.root = tl.make_root(self.base)
+        self.a = tl.make_leaf(self.base, A, ORG_A)
+        self.b = tl.make_leaf(self.base, B, ORG_B)
+
+    def sync(self):
+        return bridge.sync_once(self.root, execute=True, state_dir=self.state_dir,
+                                app_running=False)
+
+    def write(self, leaf, record, mtime_ns):
+        path = os.path.join(leaf, "local_%s.json" % tl.uid(7))
+        with open(path, "wb") as handle:
+            handle.write(json.dumps(record, separators=(",", ":")).encode("utf-8"))
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+
+    def read(self, leaf):
+        with open(os.path.join(leaf, "local_%s.json" % tl.uid(7)), "rb") as handle:
+            return json.loads(handle.read().decode("utf-8"))
+
+    def record(self, marked=True, title="t"):
+        spawn = {"ccrSessionId": "cse_1", "folder": CWD, "rcChild": True}
+        if marked:
+            spawn = {"ccrSessionId": "cse_1", "folder": CWD,
+                     "projectThreadChild": True, "rcChild": True}
+        return {"sessionId": "local_%s" % tl.uid(7), "title": title,
+                "lastActivityAt": 1, "remoteControlSpawn": spawn}
+
+    def test_other_orgs_get_the_session_unmarked_and_it_settles(self):
+        self.write(self.a, self.record(), 10 ** 18)
+
+        self.assertEqual(self.sync().applied["copies_written"], 1)
+
+        self.assertTrue(bridge.is_project_thread(self.read(self.a)))
+        self.assertFalse(bridge.is_project_thread(self.read(self.b)))
+        self.assertEqual(self.read(self.b)["remoteControlSpawn"],
+                         {"ccrSessionId": "cse_1", "folder": CWD, "rcChild": True})
+        self.assertEqual(self.read(self.b)["title"], "t")
+        self.assertTrue(self.sync().plan.is_empty())
+
+    def test_an_edit_made_in_the_other_org_comes_home_marked(self):
+        self.write(self.a, self.record(), 10 ** 18)
+        self.sync()
+        self.write(self.b, self.record(marked=False, title="renamed"), 2 * 10 ** 18)
+
+        self.sync()
+
+        self.assertEqual((self.read(self.a)["title"], self.read(self.b)["title"]),
+                         ("renamed", "renamed"))
+        self.assertTrue(bridge.is_project_thread(self.read(self.a)))
+        self.assertFalse(bridge.is_project_thread(self.read(self.b)))
+        self.assertTrue(self.sync().plan.is_empty())
+
+    def test_a_session_already_everywhere_belongs_to_the_loaded_org(self):
+        for leaf in (self.a, self.b):
+            self.write(leaf, self.record(), 10 ** 18)
+        with open(os.path.join(self.base, "config.json"), "w") as handle:
+            json.dump({"lastActiveOrgUuid": ORG_B}, handle)
+
+        self.sync()
+
+        self.assertFalse(bridge.is_project_thread(self.read(self.a)))
+        self.assertTrue(bridge.is_project_thread(self.read(self.b)))
+        self.assertTrue(self.sync().plan.is_empty())
+
+    def test_the_mirror_still_finds_a_session_only_its_home_marks(self):
+        self.write(self.a, dict(self.record(), cwd=CWD, cliSessionId="c1",
+                                createdAt=5), 10 ** 18)
+        self.sync()
+        path = bridge.transcript_path(os.path.join(self.base, "t"), CWD, "c1")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as handle:
+            handle.write(json.dumps({"x": '<project id="%s" type="project">' % CHAN}))
+
+        projects = bridge.project_threads([self.b, self.a], self.state_dir,
+                                          os.path.join(self.base, "t"))
+
+        self.assertEqual(projects[CHAN]["sessions"], ["local_%s" % tl.uid(7)])

@@ -506,7 +506,7 @@ NO_ACTIVITY = float("-inf")
 # on. Only this one key is checked: `cliSessionId` is the CLI transcript id and
 # may legitimately differ from the record's session id.
 ID_FIELD = "id"
-RECORD_KEYS_USED = (ID_FIELD, "lastActivityAt")
+RECORD_KEYS_USED = (ID_FIELD, "lastActivityAt", "remoteControlSpawn")
 
 
 class Plan(collections.namedtuple(
@@ -543,7 +543,78 @@ def _activity(parsed):
     return float(value)
 
 
-def plan_sync(leaf_states):
+# A claude.ai Project's session is marked remoteControlSpawn.projectThreadChild
+# and the sidebar hides it: claude.ai shows it under the project instead. Only
+# the org that has the project can open it there, so every other org's copy
+# drops the mark and the session shows in that account's sidebar (2026-12-11:
+# the mirrored project sections on claude2 were empty). The org a session
+# belongs to is remembered in the state dir (PROJECT_HOMES_FILENAME).
+PROJECT_HOMES_FILENAME = "project-thread-homes.json"
+
+
+def is_project_thread(parsed):
+    spawn = parsed.get("remoteControlSpawn") if isinstance(parsed, dict) else None
+    return isinstance(spawn, dict) and spawn.get("projectThreadChild") is True
+
+
+def leaf_org(leaf):
+    return os.path.basename(leaf).lower()
+
+
+def record_for_leaf(content, parsed, home_org, org):
+    """The record's bytes as the leaf of this org should hold them: marked as
+    a project thread in its home org, unmarked everywhere else."""
+    spawn = parsed.get("remoteControlSpawn") if isinstance(parsed, dict) else None
+    if not isinstance(spawn, dict):
+        return content
+    want = org == home_org
+    if want == (spawn.get("projectThreadChild") is True):
+        return content
+    try:  # `parsed` keeps only RECORD_KEYS_USED; the write needs every field
+        parsed = json.loads(content.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return content
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("remoteControlSpawn"), dict):
+        return content
+    spawn = parsed["remoteControlSpawn"]
+    spawn = dict(spawn)
+    if want:
+        spawn["projectThreadChild"] = True
+    else:
+        spawn.pop("projectThreadChild", None)
+    # Compact like the app's JSON.stringify; key order is kept.
+    return json.dumps(dict(parsed, remoteControlSpawn=spawn), ensure_ascii=False,
+                      separators=(",", ":")).encode("utf-8")
+
+
+def project_thread_homes(states, state_dir, user_data=None, save=False):
+    """{session id: home org} for every project-thread session. A new one
+    belongs to the org of the only leaf holding it, else to the org the app
+    has loaded (the app only starts project sessions for the signed-in org)."""
+    homes = load_state_json(state_dir, PROJECT_HOMES_FILENAME)
+    homes = {key: value for key, value in homes.items()
+             if isinstance(key, str) and isinstance(value, str)}
+    active = active_org(user_data) if user_data else None
+    changed = False
+    holders = collections.defaultdict(set)
+    flagged = set()
+    for state in states:
+        for session_id, item in state.records.items():
+            holders[session_id].add(leaf_org(state.path))
+            if is_project_thread(item.parsed):
+                flagged.add(session_id)
+    for session_id in sorted(flagged - set(homes)):
+        orgs = holders[session_id]
+        home = next(iter(orgs)) if len(orgs) == 1 else active
+        if home:
+            homes[session_id] = home
+            changed = True
+    if changed and save:
+        save_state_json(state_dir, PROJECT_HOMES_FILENAME, homes)
+    return homes
+
+
+def plan_sync(leaf_states, homes=None):
     """Pure merge: leaf states in, a Plan out. Touches no filesystem.
 
     Rules (docs/design.md):
@@ -624,18 +695,25 @@ def plan_sync(leaf_states):
         source_state, winner = max(candidates, key=lambda pair: (
             pair[1].mtime_ns, _activity(pair[1].parsed), pair[1].digest))
         source = source_state.record_path(session_id)
+        home = (homes or {}).get(session_id)
         for state in writable:
             dest = state.record_path(session_id)
-            if dest == source or dest in blocked:
+            if dest in blocked:
+                continue
+            content = winner.content
+            if home is not None:
+                content = record_for_leaf(content, winner.parsed, home,
+                                          leaf_org(state.path))
+            if dest == source and content == winner.content:
                 continue
             current = state.records.get(session_id)
             if (current is not None
-                    and current.content == winner.content
+                    and current.content == content
                     and current.mtime_ns == winner.mtime_ns):
                 continue
             expected = (ABSENT if current is None
                         else (current.mtime_ns, current.digest))
-            writes.append(Write(dest, winner.content, winner.mtime_ns,
+            writes.append(Write(dest, content, winner.mtime_ns,
                                 source, "record", expected))
 
     return Plan(
@@ -1367,6 +1445,17 @@ def active_account(user_data):
     return account.lower() if isinstance(account, str) and is_uuid(account) else None
 
 
+def active_org(user_data):
+    """The org the desktop app last loaded, from its config.json, or None."""
+    try:
+        with open(os.path.join(user_data, APP_CONFIG_FILENAME), "rb") as handle:
+            config = json.loads(handle.read().decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    org = config.get("lastActiveOrgUuid") if isinstance(config, dict) else None
+    return org.lower() if isinstance(org, str) and is_uuid(org) else None
+
+
 def app_is_running(platform=None):
     """Whether the desktop app is running. Unknown counts as running: holding a
     write back costs a delay, writing under a running app can cost data."""
@@ -1694,7 +1783,9 @@ def sync_once(root, execute=False, state_dir=None, app_running=None):
     deleted.
     """
     state_dir = state_dir or default_state_dir()
-    plan = plan_sync(gather(root))
+    states = gather(root)
+    plan = plan_sync(states, project_thread_homes(
+        states, state_dir, os.path.dirname(root), save=execute))
     log_plan_findings(plan)
     held = held_back_leaves(root, plan.leaves, app_running)
     tasks_plan = gather_scheduled_tasks(plan, state_dir, held, root)
@@ -2141,12 +2232,19 @@ def project_threads(leaves, state_dir, transcripts_root=None, save=False):
             continue
         for name in names:
             if name.startswith("local_") and name.endswith(".json"):
-                paths.setdefault(name[:-len(".json")], os.path.join(leaf, name))
+                paths.setdefault(name[:-len(".json")], []).append(
+                    os.path.join(leaf, name))
     known = {}
-    for session_id, path in sorted(paths.items()):
+    for session_id, leaf_paths in sorted(paths.items()):
         value = saved.get(session_id)
         if value is None:
-            value = read_project_thread(path, transcripts_root)
+            # Only the project's home org keeps the mark (record_for_leaf),
+            # so a session is a project's if any leaf's copy says so.
+            answers = [read_project_thread(path, transcripts_root)
+                       for path in leaf_paths]
+            value = next((answer for answer in answers if answer), None)
+            if value is None and all(answer is False for answer in answers):
+                value = False
         if value is not None:
             known[session_id] = value
     if save and known != saved:
@@ -3233,7 +3331,7 @@ def cmd_status(args, runner):
     if refused is not None:
         return refused
     states = gather(root)
-    plan = plan_sync(states)
+    plan = plan_sync(states, project_thread_homes(states, state_dir, os.path.dirname(root)))
     # A read-only look must surface exactly what a sync would complain about.
     log_plan_findings(plan)
     print("sessions root: %s" % root)
