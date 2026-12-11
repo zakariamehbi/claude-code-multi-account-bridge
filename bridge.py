@@ -101,6 +101,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 
 __version__ = "0.1.0"
 
@@ -1774,6 +1775,10 @@ APP_SCOPES = (
      "presets"),
     ("mcp-tool-toggles", "mcp-user-tool-toggles.json", ("owners",), "account",
      "set"),
+    # Which sidebar section each session is filed under; without it a section
+    # reaches the other account empty.
+    ("group-scopes", "claude_desktop_config.json",
+     ("preferences", "epitaxyPrefs", "dframe-group-scopes"), "account/org", "value"),
 )
 
 # Files safe to write while the app runs. The app keeps ccd-session-presets.json
@@ -1925,7 +1930,7 @@ def read_app_file(user_data, name):
 
 
 def plan_app_files(files, accounts, account_orgs, base, active=None,
-                   app_running=False, now_ns=None):
+                   app_running=False, now_ns=None, projects=None):
     """Pure merge of APP_SCOPES. files: {name: FileEntry}; accounts: account
     uuids that have at least one leaf; account_orgs: (account, org) pairs.
 
@@ -1955,6 +1960,8 @@ def plan_app_files(files, accounts, account_orgs, base, active=None,
                 if key not in node or node[key] != merged:
                     node[key] = merged
                     changed.append((scope, key))
+    if projects and CONFIG_FILENAME in new_data:
+        changed.extend(mirror_projects(new_data[CONFIG_FILENAME], account_orgs, projects))
     writes = []
     for name, entry in sorted(files.items()):
         original = json.loads(entry.content.decode("utf-8"))
@@ -2000,7 +2007,7 @@ def _accounts_and_orgs(leaves):
     return sorted({account for account, _ in pairs}), pairs
 
 
-def gather_app_files(user_data, leaves, state_dir, app_running=None):
+def gather_app_files(user_data, leaves, state_dir, app_running=None, projects=None):
     files = {}
     for name in sorted({scope[1] for scope in APP_SCOPES}):
         entry = read_app_file(user_data, name)
@@ -2012,7 +2019,8 @@ def gather_app_files(user_data, leaves, state_dir, app_running=None):
     plan = plan_app_files(files, accounts, pairs,
                           load_state_json(state_dir, APP_FILES_BASE_FILENAME),
                           active=active_account(user_data),
-                          app_running=bool(app_running), now_ns=time.time_ns())
+                          app_running=bool(app_running), now_ns=time.time_ns(),
+                          projects=projects)
     return plan._replace(writes=tuple(
         write._replace(dest=os.path.join(user_data, write.dest))
         for write in plan.writes))
@@ -2037,6 +2045,219 @@ def save_app_files_base(user_data, leaves, state_dir, keep=()):
                 else:
                     base.pop(scope, None)
     save_state_json(state_dir, APP_FILES_BASE_FILENAME, base)
+
+
+# ------------------------------------------------------------ project mirror
+# claude.ai Projects (a beta only some accounts have) live on the server, so an
+# account outside the project's org never sees them. Their sessions do reach
+# every leaf, and each one's CLI transcript names its project, so every project
+# becomes a sidebar section holding its sessions, the same in every leaf. A
+# section id is derived from the project id, so the mirror finds its own
+# sections again; a session the user filed elsewhere stays where they put it.
+CONFIG_FILENAME = "claude_desktop_config.json"
+PROJECT_THREADS_FILENAME = "project-threads.json"
+PROJECT_SECTION_NAMESPACE = uuid.UUID("5b0a7c1e-3f52-4d0e-9a51-6c2f3e8d41a7")
+TRANSCRIPT_HEAD_BYTES = 512 * 1024
+_PROJECT_ID_RE = re.compile(rb'<project id=\\?"(chan_[A-Za-z0-9]{8,64})\\?"')
+MANUAL_SECTION = {"kind": "manual", "v": 2, "members": [], "sortBy": "recency",
+                  "ascending": False, "collapsed": False, "shown": True}
+MANUAL_SECTION_SHOW = {"metadata": False, "emptyGroups": False, "sideChats": False,
+                       "slack": True}
+
+
+def default_transcripts_root(environ=None):
+    environ = os.environ if environ is None else environ
+    config = environ.get("CLAUDE_CONFIG_DIR") or os.path.join(
+        os.path.expanduser("~"), ".claude")
+    return os.path.join(config, "projects")
+
+
+def transcript_path(transcripts_root, cwd, cli_session_id):
+    """Claude Code keeps a folder's transcripts under the path with every
+    character that is not a letter or digit turned into '-'."""
+    return os.path.join(transcripts_root, re.sub(r"[^A-Za-z0-9]", "-", cwd),
+                        cli_session_id + ".jsonl")
+
+
+def project_section_id(channel):
+    return "cg-%s" % uuid.uuid5(PROJECT_SECTION_NAMESPACE, channel)
+
+
+def read_project_thread(record_path, transcripts_root):
+    """[project id, project name, createdAt] for a session a project started,
+    False for any other session, None while it cannot tell yet."""
+    try:
+        with open(record_path, "rb") as handle:
+            content = handle.read()
+    except OSError:
+        return None
+    if b'"projectThreadChild"' not in content:
+        return False
+    try:
+        record = json.loads(content.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    spawn = record.get("remoteControlSpawn") if isinstance(record, dict) else None
+    if not isinstance(spawn, dict) or spawn.get("projectThreadChild") is not True:
+        return False
+    cwd, cli = record.get("cwd"), record.get("cliSessionId")
+    if not isinstance(cwd, str) or not isinstance(cli, str) or not cli:
+        return None
+    try:
+        with open(transcript_path(transcripts_root, cwd, cli), "rb") as handle:
+            head = handle.read(TRANSCRIPT_HEAD_BYTES)
+    except OSError:
+        return None
+    found = _PROJECT_ID_RE.search(head)
+    if found is None:
+        return None
+    channel = found.group(1)
+    name = channel.decode("ascii")
+    named = re.search(rb'Project: \\"(.{1,300}?)\\" \(id: `' + channel + rb'`\)', head)
+    if named is not None:
+        try:
+            name = json.loads(b'"' + named.group(1) + b'"')
+        except ValueError:
+            name = named.group(1).decode("utf-8", "replace")
+    created = record.get("createdAt")
+    if isinstance(created, bool) or not isinstance(created, (int, float)):
+        created = 0
+    return [channel.decode("ascii"), name, created]
+
+
+def project_threads(leaves, state_dir, transcripts_root=None, save=False):
+    """{project id: {"name": ..., "sessions": [session ids]}} over every leaf.
+
+    What a session belongs to never changes, so each record is read once and
+    the answer kept in the state directory; a run reads only new sessions."""
+    transcripts_root = transcripts_root or default_transcripts_root()
+    saved = load_state_json(state_dir, PROJECT_THREADS_FILENAME).get("sessions")
+    saved = saved if isinstance(saved, dict) else {}
+    paths = {}
+    for leaf in leaves:
+        try:
+            names = os.listdir(leaf)
+        except OSError:
+            continue
+        for name in names:
+            if name.startswith("local_") and name.endswith(".json"):
+                paths.setdefault(name[:-len(".json")], os.path.join(leaf, name))
+    known = {}
+    for session_id, path in sorted(paths.items()):
+        value = saved.get(session_id)
+        if value is None:
+            value = read_project_thread(path, transcripts_root)
+        if value is not None:
+            known[session_id] = value
+    if save and known != saved:
+        save_state_json(state_dir, PROJECT_THREADS_FILENAME, {"sessions": known})
+    projects = {}
+    newest = {}
+    for session_id, value in known.items():
+        if not isinstance(value, list) or len(value) != 3:
+            continue
+        channel, name, created = value
+        project = projects.setdefault(channel, {"name": name, "sessions": []})
+        project["sessions"].append(session_id)
+        if created >= newest.get(channel, float("-inf")):
+            newest[channel] = created
+            project["name"] = name
+    for project in projects.values():
+        project["sessions"].sort()
+    return projects
+
+
+def with_project_sections(sections, projects):
+    """The sidebar's section list with one manual section per project, new
+    ones placed just above the built-in session list like a section the app
+    makes. Returns the list unchanged (same object) when nothing is missing."""
+    out = [dict(section) if isinstance(section, dict) else section
+           for section in sections]
+    by_id = {section.get("id"): section for section in out if isinstance(section, dict)}
+    changed = False
+    missing = []
+    for channel, project in sorted(projects.items(),
+                                   key=lambda item: (item[1]["name"].lower(), item[0])):
+        section_id = project_section_id(channel)
+        section = by_id.get(section_id)
+        if section is None:
+            missing.append(dict(MANUAL_SECTION, id=section_id, name=project["name"],
+                                show=dict(MANUAL_SECTION_SHOW)))
+        elif section.get("name") != project["name"]:
+            section["name"] = project["name"]
+            changed = True
+    if missing:
+        orders = [section.get("order") for section in out if isinstance(section, dict)
+                  and isinstance(section.get("order"), (int, float))
+                  and not isinstance(section.get("order"), bool)]
+        at = next((section.get("order") for section in out if isinstance(section, dict)
+                   and section.get("id") == "sessions"
+                   and isinstance(section.get("order"), (int, float))), None)
+        if at is None:
+            at = max(orders) + 1 if orders else 0
+        for section in out:
+            if (isinstance(section, dict) and section.get("order") in orders
+                    and section["order"] >= at):
+                section["order"] += len(missing)
+        for offset, section in enumerate(missing):
+            section["order"] = at + offset
+        index = next((i for i, section in enumerate(out) if isinstance(section, dict)
+                      and section.get("id") == "sessions"), len(out))
+        out[index:index] = missing
+        changed = True
+    return out if changed else sections
+
+
+def with_project_assignments(scope, projects):
+    """A leaf's dframe-group-scopes value with every project's section listed
+    and every unfiled session of the project filed under it."""
+    out = dict(scope) if isinstance(scope, dict) else {}
+    groups = [dict(group) if isinstance(group, dict) else group
+              for group in (out.get("groups") if isinstance(out.get("groups"), list) else [])]
+    assignments = dict(out.get("assignments")) if isinstance(out.get("assignments"), dict) else {}
+    by_id = {group.get("id"): group for group in groups if isinstance(group, dict)}
+    for channel, project in sorted(projects.items()):
+        group_id = project_section_id(channel)
+        group = by_id.get(group_id)
+        if group is None:
+            groups.append({"id": group_id, "name": project["name"], "mode": "code"})
+        elif group.get("name") != project["name"]:
+            group["name"] = project["name"]
+        for session_id in project["sessions"]:
+            assignments.setdefault("code:" + session_id, group_id)
+    out.update(groups=groups, assignments=assignments)
+    out.setdefault("order", {})
+    return out if out != scope else scope
+
+
+def mirror_projects(config, account_orgs, projects):
+    """Apply the mirror to every leaf's sidebar in the parsed app config, in
+    place. Returns the (scope, key) pairs it changed. A leaf the app has not
+    given a section list yet is left for the app to seed."""
+    prefs = _dig(config, ("preferences", "epitaxyPrefs"))
+    sections_node = prefs.get("dframe-code-sections") if prefs is not None else None
+    if not isinstance(sections_node, dict):
+        return []
+    scopes_node = prefs.get("dframe-group-scopes")
+    if scopes_node is None:
+        scopes_node = prefs["dframe-group-scopes"] = {}
+    if not isinstance(scopes_node, dict):
+        return []
+    changed = []
+    for pair in account_orgs:
+        key = "%s/%s" % pair
+        value = sections_node.get(key)
+        if not isinstance(value, dict) or not isinstance(value.get("sections"), list):
+            continue
+        sections = with_project_sections(value["sections"], projects)
+        if sections is not value["sections"]:
+            sections_node[key] = dict(value, sections=sections)
+            changed.append(("project-sections", key))
+        scope = with_project_assignments(scopes_node.get(key), projects)
+        if scope is not scopes_node.get(key):
+            scopes_node[key] = scope
+            changed.append(("project-assignments", key))
+    return changed
 
 
 def format_app_counts(app_plan):
@@ -2464,14 +2685,17 @@ def _format_counts(counts):
     return " ".join("%s=%d" % (key, counts[key]) for key in order)
 
 
-def sync_app_files(user_data, leaves, state_dir, execute=False, app_running=None):
+def sync_app_files(user_data, leaves, state_dir, execute=False, app_running=None,
+                   projects=None):
     """Plan, and when executing back up and apply, the APP_SCOPES merge.
 
     Returns (plan, backup directory or None, applied counts or None). The base
     is saved on every --execute run, held back or not: it is what tells the
     next run which account changed a value.
     """
-    plan = gather_app_files(user_data, leaves, state_dir, app_running)
+    if projects is None:
+        projects = project_threads(leaves, state_dir, save=execute)
+    plan = gather_app_files(user_data, leaves, state_dir, app_running, projects)
     if not execute:
         return plan, None, None
     sweep_stale_temp_files([user_data])
@@ -2684,9 +2908,11 @@ def read_local_storage_presets(db):
     return stored
 
 
-def sync_local_storage_presets(user_data, state_dir, execute=False, app_running=None):
+def sync_local_storage_presets(user_data, state_dir, execute=False, app_running=None,
+                               leaves=(), projects=None):
     """Merge every account's environments into each account's Local Storage
-    list. Only while the app is quit; returns (plan, backup or None)."""
+    list, and mirror the projects into the window's copy of the sidebar. Only
+    while the app is quit; returns (plan, backup or None)."""
     if app_running is None:
         app_running = app_is_running()
     directory = os.path.join(user_data, LOCAL_STORAGE_DIR)
@@ -2715,8 +2941,9 @@ def sync_local_storage_presets(user_data, state_dir, execute=False, app_running=
     try:
         stored = read_local_storage_presets(db)
         writes = plan_local_storage_presets(stored, file_lists)
-        plan = LocalStoragePlan(len(stored), len(writes), False, None)
-        if execute and writes:
+        sidebar = plan_local_storage_projects(db, leaves, projects)
+        plan = LocalStoragePlan(len(stored), len(writes) + len(sidebar), False, None)
+        if execute and (writes or sidebar):
             paths = [os.path.join(directory, name) for name in os.listdir(directory)
                      if name != "LOCK"]
             backup = backup_changes(state_dir, user_data, paths)
@@ -2726,10 +2953,53 @@ def sync_local_storage_presets(user_data, state_dir, execute=False, app_running=
             for account, value in sorted(writes.items()):
                 text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
                 db.put(prefix + account.encode("ascii"), encode_local_storage(text))
+            for key, value in sorted(sidebar.items()):
+                text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                db.put(key, encode_local_storage(text))
             backup = backup.path
     finally:
         db.close()
     return plan, backup
+
+
+# The window keeps its own copy of the sidebar prefs in Local Storage, as
+# {"value": ..., "tabId": "", "timestamp": ms}, next to the app config's.
+LOCAL_STORAGE_SIDEBAR = ("LSS-persisted.dframe-code-sections",
+                         "LSS-persisted.dframe-group-scopes")
+
+
+def plan_local_storage_projects(db, leaves, projects, now_ms=None):
+    """{Local Storage key: new value} for the window's sidebar copy."""
+    if not projects:
+        return {}
+    keys = [LOCAL_STORAGE_ORIGIN + name.encode("ascii") for name in LOCAL_STORAGE_SIDEBAR]
+    stored = {}
+    for key in keys:
+        for found, value in db.items(key):
+            if found != key:
+                continue
+            try:
+                parsed = json.loads(decode_local_storage(value))
+            except ValueError:
+                return {}
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("value"), dict):
+                return {}
+            stored[key] = parsed
+    if keys[0] not in stored:
+        return {}  # the window has not saved a sidebar yet
+    scopes = stored.get(keys[1]) or {"value": {}, "tabId": ""}
+    config = {"preferences": {"epitaxyPrefs": {
+        "dframe-code-sections": dict(stored[keys[0]]["value"]),
+        "dframe-group-scopes": dict(scopes["value"])}}}
+    _, account_orgs = _accounts_and_orgs(leaves)
+    changed = {scope for scope, _ in mirror_projects(config, account_orgs, projects)}
+    if not changed:
+        return {}
+    prefs = config["preferences"]["epitaxyPrefs"]
+    stamp = int(time.time() * 1000) if now_ms is None else now_ms
+    return {keys[0]: dict(stored[keys[0]], value=prefs["dframe-code-sections"],
+                          timestamp=stamp),
+            keys[1]: dict(scopes, value=prefs["dframe-group-scopes"], timestamp=stamp)}
 
 
 def format_local_storage_counts(plan):
@@ -2834,10 +3104,12 @@ def cmd_sync(args):
             results = [sync_once(each, execute=execute, state_dir=state_dir)
                        for each in roots]
             leaves = [leaf for result in results for leaf in result.plan.leaves]
+            projects = project_threads(leaves, state_dir, save=execute)
             app_plan, app_backup, app_applied = sync_app_files(
-                user_data, leaves, state_dir, execute=execute)
+                user_data, leaves, state_dir, execute=execute, projects=projects)
             ls_plan, ls_backup = sync_local_storage_presets(
-                user_data, state_dir, execute=execute)
+                user_data, state_dir, execute=execute, leaves=leaves,
+                projects=projects)
             if execute and quiet:
                 save_fingerprint(user_data, state_dir)
     except LockHeld as held:

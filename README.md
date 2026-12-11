@@ -147,6 +147,21 @@ python3 bridge.py status            # ... says whether it is loaded
 python3 bridge.py uninstall-agent   # unload it and delete the plist
 ```
 
+claude.ai Projects live on the server, in the org of the account that made
+them, so another account never sees them. The sessions a project starts on this
+Mac do reach every leaf (`remoteControlSpawn.projectThreadChild`), and each
+one's CLI transcript (`~/.claude/projects/<folder>/<cliSessionId>.jsonl`) names
+its project (`<project id="chan_…">`, `Project: "<name>"`). So every project
+becomes a manual sidebar section with that name, holding its sessions, in every
+account/org: in `claude_desktop_config.json` and in the window's copy in Local
+Storage (`LSS-persisted.dframe-code-sections` / `dframe-group-scopes`), both
+only while the app is quit. The section id is derived from the project id, and its name follows the
+project's newest session. A session you file elsewhere stays there;
+a mirrored section you delete comes back while its project has sessions. What
+each session belongs to never changes, so it is read once and kept in
+`project-threads.json` in the state directory; a project session that never
+ran (no `cliSessionId`) has no transcript and stays unfiled.
+
 `install-agent` writes
 `~/Library/LaunchAgents/com.claude-code-multi-account-bridge.plist` with
 `WatchPaths` on the sessions root, **every account folder** and every current
@@ -252,6 +267,8 @@ per-account state that is yours rather than the server's:
 | Cowork memory | `<leaf>/memory/` | same as above |
 | The Cowork tree | `local-agent-mode-sessions/<account>/<org>/` | the same records, tombstones, scheduled tasks and folders, when the tree exists |
 | Sidebar sections (pinned, routines, grouping, collapsed) | `claude_desktop_config.json` `dframe-code-sections` | one layout for every account/org |
+| Which section each session is filed under | `claude_desktop_config.json` `dframe-group-scopes` | one filing for every account/org |
+| claude.ai Projects (beta) | sessions a project started, named by their CLI transcript | one sidebar section per project in every account/org (see below) |
 | Per-account UI flags and Cowork model fallback | `claude_desktop_config.json` | per key |
 | Session presets (environments) | `ccd-session-presets.json` | union by `id`, newest `lastUsedAt` wins; written while the app runs; a delete stays in its account (delete it in each) |
 | MCP tool toggles | `mcp-user-tool-toggles.json` | merged as a set; removals carry across |

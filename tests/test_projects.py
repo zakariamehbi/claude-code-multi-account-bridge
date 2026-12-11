@@ -1,0 +1,211 @@
+"""claude.ai Projects mirrored as sidebar sections, on synthetic trees."""
+
+import json
+import os
+import shutil
+import tempfile
+import unittest
+
+import bridge_testlib as tl
+import bridge
+
+A, B = tl.uid(1), tl.uid(2)
+ORG_A, ORG_B = tl.uid(11), tl.uid(22)
+CHAN = "chan_01DtormPo4NGtAxY85ECw4se"
+CWD = "/Users/someone/Code"
+
+
+def builtin_sections():
+    return [{"id": "pinned", "kind": "pinned", "order": 0},
+            {"id": "routines", "kind": "routines", "order": 1},
+            {"id": "sessions", "kind": "sessions", "order": 2}]
+
+
+class ProjectMirrorTest(unittest.TestCase):
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="bridge-test-")
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.state_dir = os.path.join(self.base, "state")
+        self.transcripts = os.path.join(self.base, "transcripts")
+        self.a = tl.make_leaf(self.base, A, ORG_A)
+        self.b = tl.make_leaf(self.base, B, ORG_B)
+
+    def project_session(self, session_id, cli, name="Sprout", created=5, channel=CHAN):
+        record = {"cwd": CWD, "cliSessionId": cli, "createdAt": created,
+                  "remoteControlSpawn": {"projectThreadChild": True, "rcChild": True}}
+        for leaf in (self.a, self.b):
+            tl.write_other(leaf, "%s.json" % session_id,
+                           json.dumps(record).encode("utf-8"))
+        first = {"type": "user", "message": {"content": (
+            '<wake reason="mention">\n  <project id="%s" type="project">' % channel)}}
+        system = {"append": '## Where you are\n\nProject: "%s" (id: `%s`)\n' % (name, channel)}
+        path = bridge.transcript_path(self.transcripts, CWD, cli)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(json.dumps(system) + "\n" + json.dumps(first) + "\n")
+
+    def plain_session(self, session_id):
+        tl.write_other(self.a, "%s.json" % session_id,
+                       json.dumps({"cwd": CWD, "cliSessionId": "x"}).encode("utf-8"))
+
+    def threads(self, save=True):
+        return bridge.project_threads([self.a, self.b], self.state_dir,
+                                      self.transcripts, save=save)
+
+    def config(self, group_scopes=None):
+        prefs = {"dframe-code-sections": {
+            "%s/%s" % (A, ORG_A): {"sections": builtin_sections()},
+            "%s/%s" % (B, ORG_B): {"sections": builtin_sections()}}}
+        if group_scopes is not None:
+            prefs["dframe-group-scopes"] = group_scopes
+        return {"preferences": {"epitaxyPrefs": prefs}}
+
+    def test_project_sessions_are_grouped_by_the_project_their_transcript_names(self):
+        self.project_session("local_s1", "c1", created=1)
+        self.project_session("local_s2", "c2", name="Sprout (renamed)", created=9)
+        self.plain_session("local_s3")
+
+        projects = self.threads()
+
+        self.assertEqual(projects, {CHAN: {"name": "Sprout (renamed)",
+                                           "sessions": ["local_s1", "local_s2"]}})
+
+    def test_each_record_is_read_once(self):
+        self.project_session("local_s1", "c1")
+        self.threads()
+        shutil.rmtree(self.transcripts)
+
+        self.assertEqual(self.threads()[CHAN]["sessions"], ["local_s1"])
+
+    def test_a_session_without_its_transcript_yet_is_asked_again(self):
+        self.project_session("local_s1", "c1")
+        shutil.rmtree(self.transcripts)
+        self.assertEqual(self.threads(), {})
+
+        self.project_session("local_s1", "c1")
+
+        self.assertEqual(list(self.threads()), [CHAN])
+
+    def test_every_leaf_gets_a_section_holding_the_projects_sessions(self):
+        self.project_session("local_s1", "c1")
+        config = self.config()
+
+        bridge.mirror_projects(config, [(A, ORG_A), (B, ORG_B)], self.threads())
+
+        prefs = config["preferences"]["epitaxyPrefs"]
+        section_id = bridge.project_section_id(CHAN)
+        for key in ("%s/%s" % (A, ORG_A), "%s/%s" % (B, ORG_B)):
+            sections = prefs["dframe-code-sections"][key]["sections"]
+            self.assertEqual([(s["id"], s["order"]) for s in sections],
+                             [("pinned", 0), ("routines", 1), (section_id, 2),
+                              ("sessions", 3)])
+            self.assertEqual(sections[2]["kind"], "manual")
+            self.assertEqual(sections[2]["name"], "Sprout")
+            scope = prefs["dframe-group-scopes"][key]
+            self.assertEqual(scope["groups"], [{"id": section_id, "name": "Sprout",
+                                                "mode": "code"}])
+            self.assertEqual(scope["assignments"], {"code:local_s1": section_id})
+
+    def test_a_second_run_changes_nothing(self):
+        self.project_session("local_s1", "c1")
+        config = self.config()
+        projects = self.threads()
+        bridge.mirror_projects(config, [(A, ORG_A), (B, ORG_B)], projects)
+        before = json.dumps(config, sort_keys=True)
+
+        changed = bridge.mirror_projects(config, [(A, ORG_A), (B, ORG_B)], projects)
+
+        self.assertEqual(changed, [])
+        self.assertEqual(json.dumps(config, sort_keys=True), before)
+
+    def test_a_session_the_user_filed_elsewhere_stays_there(self):
+        self.project_session("local_s1", "c1")
+        key = "%s/%s" % (A, ORG_A)
+        config = self.config({key: {"groups": [{"id": "cg-mine", "name": "Mine",
+                                                "mode": "code"}],
+                                    "assignments": {"code:local_s1": "cg-mine"},
+                                    "order": {}}})
+
+        bridge.mirror_projects(config, [(A, ORG_A)], self.threads())
+
+        scope = config["preferences"]["epitaxyPrefs"]["dframe-group-scopes"][key]
+        self.assertEqual(scope["assignments"], {"code:local_s1": "cg-mine"})
+        self.assertEqual(len(scope["groups"]), 2)
+
+    def test_a_leaf_without_a_sidebar_yet_is_left_to_the_app(self):
+        self.project_session("local_s1", "c1")
+        config = {"preferences": {"epitaxyPrefs": {"dframe-code-sections": {}}}}
+
+        self.assertEqual(bridge.mirror_projects(config, [(A, ORG_A)], self.threads()), [])
+
+    def test_the_sync_writes_the_mirror_into_the_app_config(self):
+        self.project_session("local_s1", "c1")
+        tl.write_other(self.base, "claude_desktop_config.json",
+                       json.dumps(self.config(), indent=2).encode("utf-8"))
+        projects = self.threads()
+
+        bridge.sync_app_files(self.base, [self.a, self.b], self.state_dir,
+                              execute=True, app_running=False, projects=projects)
+        plan, _, _ = bridge.sync_app_files(self.base, [self.a, self.b], self.state_dir,
+                                           execute=True, app_running=False,
+                                           projects=projects)
+
+        with open(os.path.join(self.base, "claude_desktop_config.json")) as handle:
+            prefs = json.load(handle)["preferences"]["epitaxyPrefs"]
+        scope = prefs["dframe-group-scopes"]["%s/%s" % (B, ORG_B)]
+        self.assertEqual(scope["assignments"],
+                         {"code:local_s1": bridge.project_section_id(CHAN)})
+        self.assertEqual(plan.writes, ())
+
+    @unittest.skipUnless(bridge.leveldb_library(), "no LevelDB library")
+    def test_the_windows_sidebar_copy_gets_the_mirror_too(self):
+        self.project_session("local_s1", "c1")
+        directory = os.path.join(self.base, bridge.LOCAL_STORAGE_DIR)
+        create_leveldb(directory)
+        db = bridge.LevelDB(directory, bridge.leveldb_library())
+        sections_key, scopes_key = [bridge.LOCAL_STORAGE_ORIGIN + name.encode("ascii")
+                                    for name in bridge.LOCAL_STORAGE_SIDEBAR]
+        db.put(sections_key, bridge.encode_local_storage(json.dumps(
+            {"value": {"%s/%s" % (A, ORG_A): {"sections": builtin_sections()}},
+             "tabId": "", "timestamp": 1})))
+        db.close()
+        projects = self.threads()
+
+        plan, _ = bridge.sync_local_storage_presets(
+            self.base, self.state_dir, execute=True, app_running=False,
+            leaves=[self.a, self.b], projects=projects)
+        again, _ = bridge.sync_local_storage_presets(
+            self.base, self.state_dir, execute=True, app_running=False,
+            leaves=[self.a, self.b], projects=projects)
+
+        db = bridge.LevelDB(directory, bridge.leveldb_library())
+        try:
+            stored = {key: json.loads(bridge.decode_local_storage(value))
+                      for key, value in db.items(bridge.LOCAL_STORAGE_ORIGIN)}
+        finally:
+            db.close()
+        key = "%s/%s" % (A, ORG_A)
+        self.assertEqual((plan.writes, again.writes), (2, 0))
+        self.assertGreater(stored[scopes_key]["timestamp"], 1)
+        self.assertEqual(stored[scopes_key]["value"][key]["assignments"],
+                         {"code:local_s1": bridge.project_section_id(CHAN)})
+        self.assertEqual(len(stored[sections_key]["value"][key]["sections"]), 4)
+
+
+def create_leveldb(directory):
+    import ctypes
+    os.makedirs(directory)
+    lib = ctypes.CDLL(bridge.leveldb_library())
+    lib.leveldb_options_create.restype = ctypes.c_void_p
+    lib.leveldb_options_set_create_if_missing.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
+    lib.leveldb_open.restype = ctypes.c_void_p
+    lib.leveldb_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                 ctypes.POINTER(ctypes.c_char_p)]
+    lib.leveldb_close.argtypes = [ctypes.c_void_p]
+    options = lib.leveldb_options_create()
+    lib.leveldb_options_set_create_if_missing(options, 1)
+    lib.leveldb_close(lib.leveldb_open(options, directory.encode(),
+                                       ctypes.byref(ctypes.c_char_p())))
+
+if __name__ == "__main__":
+    unittest.main()
