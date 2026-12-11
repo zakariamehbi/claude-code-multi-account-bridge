@@ -2239,9 +2239,42 @@ def read_project_thread(record_path, transcripts_root):
         created = 0
     # The claude.ai session that spawned it, if one did: a project thread's
     # session hands work to local sessions this way.
-    coordinator = _COORDINATOR_RE.search(head)
-    coordinator = "cse_" + coordinator.group(1).decode("ascii") if coordinator else ""
-    return [channel.decode("ascii"), name, created, coordinator]
+    spawned = _COORDINATOR_RE.search(head)
+    coordinator = "cse_" + spawned.group(1).decode("ascii") if spawned else ""
+    job = job_label(head[spawned.end():spawned.end() + 4000]) if spawned else ""
+    return [channel.decode("ascii"), name, created, coordinator, job]
+
+
+# Words a coordinator's note opens with that say nothing about the job.
+_NOTE_NOISE_RE = re.compile(
+    r"^(?:(?:read-only|read only)[^.:]*[.:]\s*|change nothing[^.:]*[.:]\s*"
+    r"|goal:\s*|do only this:\s*|task:\s*)+", re.I)
+
+
+def job_label(relay):
+    """A few words for what a spawned session was asked to do: the first
+    sentence of the coordinator's note (bytes after the relay tag, still
+    JSON-escaped), cut to JOB_LABEL_WORDS words."""
+    text = relay.split(b">", 1)[-1].split(b"</relay>", 1)[0]
+    try:
+        text = json.loads(b'"' + text.rstrip(b"\\") + b'"')
+    except ValueError:
+        text = text.decode("utf-8", "replace").replace("\\n", "\n")
+    lines = [re.sub(r"<[^>]*>", "", line).strip() for line in text.splitlines()]
+    lines = [line for line in lines if line and "written by the coordinator" not in line]
+    if not lines:
+        return ""
+    text = re.sub(r"\([^)]*\)|`", "", _NOTE_NOISE_RE.sub("", lines[0]))
+    sentence = re.split(r"(?<=[.:;!?])\s", text.strip(), 1)[0].rstrip(".:;!? ")
+    words = sentence.split()
+    if not words:
+        return ""
+    label = " ".join(words[:JOB_LABEL_WORDS])
+    label = label[0].upper() + label[1:]
+    return label + ("\u2026" if len(words) > JOB_LABEL_WORDS else "")
+
+
+JOB_LABEL_WORDS = 5
 
 
 def project_threads(leaves, state_dir, transcripts_root=None, save=False):
@@ -2265,8 +2298,8 @@ def project_threads(leaves, state_dir, transcripts_root=None, save=False):
     known = {}
     for session_id, leaf_paths in sorted(paths.items()):
         value = saved.get(session_id)
-        if isinstance(value, list) and len(value) == 3:
-            value = None  # saved before the thread was recorded: read it again
+        if isinstance(value, list) and len(value) in (3, 4):
+            value = None  # saved before the thread and job were recorded: read it again
         if value is None:
             # Only the project's home org keeps the mark (record_for_leaf),
             # so a session is a project's if any leaf's copy says so.
@@ -2282,13 +2315,14 @@ def project_threads(leaves, state_dir, transcripts_root=None, save=False):
     projects = {}
     newest = {}
     for session_id, value in known.items():
-        if not isinstance(value, list) or len(value) != 4:
+        if not isinstance(value, list) or len(value) != 5:
             continue
-        channel, name, created, thread = value
+        channel, name, created, thread, job = value
         project = projects.setdefault(channel, {"name": name, "sessions": [],
-                                                "threads": {}})
+                                                "threads": {}, "jobs": {}})
         project["sessions"].append(session_id)
         project["threads"][session_id] = thread
+        project["jobs"][session_id] = job
         if created >= newest.get(channel, float("-inf")):
             newest[channel] = created
             project["name"] = name
@@ -2305,6 +2339,8 @@ def project_threads(leaves, state_dir, transcripts_root=None, save=False):
 # each thread's session) is refreshed from there (README).
 PROJECT_EMOJIS_FILENAME = "project-emojis.json"
 PROJECT_TITLES_FILENAME = "project-thread-titles.json"
+# {session id: job label} chosen by hand; others take job_label()'s guess.
+PROJECT_JOBS_FILENAME = "project-job-labels.json"
 PROJECT_EMOJI_PALETTE = ("\U0001F4D8", "\U0001F4D7", "\U0001F4D9", "\U0001F4D5",
                          "\U0001F4D2", "\U0001F4D3")
 
@@ -2346,14 +2382,25 @@ def project_session_titles(states, state_dir):
             spawn = (item.parsed or {}).get("remoteControlSpawn")
             if isinstance(spawn, dict) and isinstance(spawn.get("ccrSessionId"), str):
                 own.setdefault(session_id, spawn["ccrSessionId"])
-    titles = {}
+    chosen_jobs = load_state_json(state_dir, PROJECT_JOBS_FILENAME)
+    found = {}
     for channel, project in with_project_emojis(projects, state_dir).items():
         for session_id in project["sessions"]:
             sid = session_id[len("local_"):] if session_id.startswith("local_") else session_id
-            title = known.get(own.get(sid, "")) or known.get(
-                project["threads"].get(session_id, ""))
-            titles[sid] = (project["emoji"], title if isinstance(title, str) and title else None)
-    return titles
+            thread = next((key for key in (own.get(sid, ""), project["threads"].get(session_id, ""))
+                           if isinstance(known.get(key), str) and known[key]), None)
+            job = chosen_jobs.get(session_id) or chosen_jobs.get(sid) or project.get(
+                "jobs", {}).get(session_id) or ""
+            found[sid] = (project["emoji"], known[thread] if thread else None, thread, job)
+    # A thread that handed out several jobs would show the same title on each
+    # of its sessions: those lead with their job instead.
+    shared = {}
+    for emoji, title, thread, job in found.values():
+        if thread:
+            shared[thread] = shared.get(thread, 0) + 1
+    return {sid: (emoji, ("%s \u00b7 %s" % (job, title))
+                  if title and job and shared.get(thread, 0) > 1 else title)
+            for sid, (emoji, title, thread, job) in found.items()}
 
 
 def project_section_ids(sections, projects):

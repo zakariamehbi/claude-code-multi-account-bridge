@@ -70,7 +70,8 @@ class ProjectMirrorTest(unittest.TestCase):
 
         self.assertEqual(projects, {CHAN: {"name": "Sprout (renamed)",
                                            "sessions": ["local_s1", "local_s2"],
-                                           "threads": {"local_s1": "", "local_s2": ""}}})
+                                           "threads": {"local_s1": "", "local_s2": ""},
+                                           "jobs": {"local_s1": "", "local_s2": ""}}})
 
     def test_each_record_is_read_once(self):
         self.project_session("local_s1", "c1")
@@ -364,13 +365,19 @@ class ProjectTitleTest(TwoOrgsCase):
     """Outside the project's org a project session is titled like its
     claude.ai thread, with the project's emoji in front (2026-12-11)."""
 
-    def project(self, coordinator=None, title_source="auto"):
-        record = dict(self.record(), cwd=CWD, cliSessionId="c1", createdAt=5,
+    def project(self, coordinator=None, title_source="auto", n=7, note=""):
+        record = dict(self.record(), cwd=CWD, cliSessionId="c%d" % n, createdAt=5,
+                      sessionId="local_%s" % tl.uid(n),
                       title="Local session (from a project)", titleSource=title_source)
-        self.write(self.a, record, 10 ** 18)
-        path = bridge.transcript_path(os.path.join(self.base, "t"), CWD, "c1")
+        path = os.path.join(self.a, "local_%s.json" % tl.uid(n))
+        with open(path, "wb") as handle:
+            handle.write(json.dumps(record, separators=(",", ":")).encode("utf-8"))
+        os.utime(path, ns=(10 ** 18, 10 ** 18))
+        path = bridge.transcript_path(os.path.join(self.base, "t"), CWD, "c%d" % n)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        relay = ('<relay from="coordinator" session="session_%s" reason="spawn">' % coordinator
+        relay = ('<relay from="coordinator" session="session_%s" reason="spawn">\n'
+                 '  The note below was written by the coordinator session.\n'
+                 '  <note>\n%s\n</note></relay>' % (coordinator, note)
                  if coordinator else "")
         with open(path, "w") as handle:
             handle.write(json.dumps({"type": "user", "message": {"content": (
@@ -430,3 +437,43 @@ class ProjectTitleTest(TwoOrgsCase):
         self.assertEqual(projects[CHAN]["name"], "\U0001F331 Sprout")
         self.assertEqual(bridge.with_project_emojis(projects, self.state_dir)[CHAN]["name"],
                          "\U0001F331 Sprout")
+
+    def title_of(self, n):
+        with open(os.path.join(self.b, "local_%s.json" % tl.uid(n)), "rb") as handle:
+            return json.loads(handle.read().decode("utf-8"))["title"]
+
+    def test_sessions_of_one_thread_lead_with_their_job(self):
+        self.project(coordinator="01AW6onCoordinator", n=7,
+                     note="Read-only check, change nothing. Compile the iOS Release "
+                          "build of PR 6 (branch x) on this Mac.")
+        self.project(coordinator="01AW6onCoordinator", n=8, note="Goal: enable FinanceKit.")
+        self.state(bridge.PROJECT_TITLES_FILENAME, {"cse_01AW6onCoordinator": "Fix the audit"})
+        self.state(bridge.PROJECT_EMOJIS_FILENAME, {CHAN: "\U0001F331"})
+
+        self.sync()
+
+        self.assertEqual(self.title_of(7),
+                         "\U0001F331 Compile the iOS Release build\u2026 \u00b7 Fix the audit")
+        self.assertEqual(self.title_of(8), "\U0001F331 Enable FinanceKit \u00b7 Fix the audit")
+        self.assertTrue(self.sync().plan.is_empty())
+
+    def test_a_job_label_chosen_by_hand_wins(self):
+        self.project(coordinator="01AW6onCoordinator", n=7, note="Do a thing.")
+        self.project(coordinator="01AW6onCoordinator", n=8, note="Do another.")
+        self.state(bridge.PROJECT_TITLES_FILENAME, {"cse_01AW6onCoordinator": "Fix the audit"})
+        self.state(bridge.PROJECT_EMOJIS_FILENAME, {CHAN: "\U0001F331"})
+        self.state(bridge.PROJECT_JOBS_FILENAME, {"local_%s" % tl.uid(7): "Build PR 6"})
+
+        self.sync()
+
+        self.assertEqual(self.title_of(7), "\U0001F331 Build PR 6 \u00b7 Fix the audit")
+        self.assertEqual(self.title_of(8), "\U0001F331 Do another \u00b7 Fix the audit")
+
+    def test_a_thread_with_one_session_keeps_the_plain_title(self):
+        self.project(coordinator="01AW6onCoordinator", note="Do a thing.")
+        self.state(bridge.PROJECT_TITLES_FILENAME, {"cse_01AW6onCoordinator": "Fix the audit"})
+        self.state(bridge.PROJECT_EMOJIS_FILENAME, {CHAN: "\U0001F331"})
+
+        self.sync()
+
+        self.assertEqual(self.title_of(7), "\U0001F331 Fix the audit")

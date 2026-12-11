@@ -182,6 +182,11 @@ typed in the app (`titleSource: "user"`) is kept. In the state dir:
   so refresh it from there when new threads appear; until then a new session
   keeps its own title, with the emoji in front.
 
+When one thread handed out several jobs (each its own local session), its
+sessions lead with a job label, `🌱 Enable FinanceKit · Fix production audit
+findings`: from `project-job-labels.json` (`{session id: label}`) if set, else
+the first words of the coordinator's note that started the session.
+
 Rename the app-made sections (see above) when an emoji changes, before the
 bridge next runs with the app quit, or it adds sections under the new name. The section id is derived from the project id, and its name follows the
 project's newest session. A session you file elsewhere stays there;
