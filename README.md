@@ -167,7 +167,23 @@ The sidebar hides a project's sessions (`remoteControlSpawn.projectThreadChild`)
 because claude.ai lists them under the project. Only the org that has the
 project keeps that mark; every other org's copy of the record drops it, so the
 sessions show (and fill the mirrored sections) there. Which org a project
-session belongs to is kept in `project-thread-homes.json` in the state dir. The section id is derived from the project id, and its name follows the
+session belongs to is kept in `project-thread-homes.json` in the state dir.
+
+Outside the project's org a project session is also titled like its claude.ai
+thread (its own session's title, else that of the session that spawned it),
+with the project's emoji in front; the sections carry the emoji too. A title
+typed in the app (`titleSource: "user"`) is kept. In the state dir:
+
+- `project-emojis.json`: `{project id: emoji}`; a project not listed gets one
+  from a fixed palette.
+- `project-thread-titles.json`: `{claude.ai session id: title}` of every
+  thread's session. Only a browser signed in to the project's account can read
+  them (`GET /v1/code/channels/<project id>/threads`, `bound_sessions[].title`),
+  so refresh it from there when new threads appear; until then a new session
+  keeps its own title, with the emoji in front.
+
+Rename the app-made sections (see above) when an emoji changes, before the
+bridge next runs with the app quit, or it adds sections under the new name. The section id is derived from the project id, and its name follows the
 project's newest session. A session you file elsewhere stays there;
 a mirrored section you delete comes back while its project has sessions. What
 each session belongs to never changes, so it is read once and kept in

@@ -506,7 +506,8 @@ NO_ACTIVITY = float("-inf")
 # on. Only this one key is checked: `cliSessionId` is the CLI transcript id and
 # may legitimately differ from the record's session id.
 ID_FIELD = "id"
-RECORD_KEYS_USED = (ID_FIELD, "lastActivityAt", "remoteControlSpawn")
+RECORD_KEYS_USED = (ID_FIELD, "lastActivityAt", "remoteControlSpawn", "title",
+                    "titleSource")
 
 
 class Plan(collections.namedtuple(
@@ -561,14 +562,27 @@ def leaf_org(leaf):
     return os.path.basename(leaf).lower()
 
 
-def record_for_leaf(content, parsed, home_org, org):
+def record_for_leaf(content, parsed, home_org, org, title=None):
     """The record's bytes as the leaf of this org should hold them: marked as
-    a project thread in its home org, unmarked everywhere else."""
+    a project thread in its home org; elsewhere unmarked and, given
+    title=(emoji, thread title or None), titled like the project's thread on
+    claude.ai with the project's emoji in front. A title the user typed
+    (titleSource "user") is kept."""
     spawn = parsed.get("remoteControlSpawn") if isinstance(parsed, dict) else None
     if not isinstance(spawn, dict):
         return content
     want = org == home_org
-    if want == (spawn.get("projectThreadChild") is True):
+    new_title = None
+    if not want and title is not None and parsed.get("titleSource") != "user":
+        emoji, base = title
+        current = parsed.get("title") if isinstance(parsed.get("title"), str) else ""
+        if base is None:
+            base = current[len(emoji):].lstrip() if current.startswith(emoji) else current
+        if base:
+            new_title = "%s %s" % (emoji, base)
+            if new_title == current:
+                new_title = None
+    if want == (spawn.get("projectThreadChild") is True) and new_title is None:
         return content
     try:  # `parsed` keeps only RECORD_KEYS_USED; the write needs every field
         parsed = json.loads(content.decode("utf-8"))
@@ -576,15 +590,16 @@ def record_for_leaf(content, parsed, home_org, org):
         return content
     if not isinstance(parsed, dict) or not isinstance(parsed.get("remoteControlSpawn"), dict):
         return content
-    spawn = parsed["remoteControlSpawn"]
-    spawn = dict(spawn)
+    spawn = dict(parsed["remoteControlSpawn"])
     if want:
         spawn["projectThreadChild"] = True
     else:
         spawn.pop("projectThreadChild", None)
+    parsed = dict(parsed, remoteControlSpawn=spawn)
+    if new_title is not None:
+        parsed["title"] = new_title
     # Compact like the app's JSON.stringify; key order is kept.
-    return json.dumps(dict(parsed, remoteControlSpawn=spawn), ensure_ascii=False,
-                      separators=(",", ":")).encode("utf-8")
+    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def project_thread_homes(states, state_dir, user_data=None, save=False):
@@ -614,7 +629,7 @@ def project_thread_homes(states, state_dir, user_data=None, save=False):
     return homes
 
 
-def plan_sync(leaf_states, homes=None):
+def plan_sync(leaf_states, homes=None, titles=None):
     """Pure merge: leaf states in, a Plan out. Touches no filesystem.
 
     Rules (docs/design.md):
@@ -692,10 +707,13 @@ def plan_sync(leaf_states, homes=None):
         records_seen += 1
         if session_id in blocked_ids:
             continue
-        source_state, winner = max(candidates, key=lambda pair: (
-            pair[1].mtime_ns, _activity(pair[1].parsed), pair[1].digest))
-        source = source_state.record_path(session_id)
         home = (homes or {}).get(session_id)
+        # Per-org copies of a project session keep the winner's mtime, so they
+        # tie; the home org's copy wins the tie and the others follow it.
+        source_state, winner = max(candidates, key=lambda pair: (
+            pair[1].mtime_ns, _activity(pair[1].parsed),
+            home is not None and leaf_org(pair[0].path) == home, pair[1].digest))
+        source = source_state.record_path(session_id)
         for state in writable:
             dest = state.record_path(session_id)
             if dest in blocked:
@@ -703,7 +721,8 @@ def plan_sync(leaf_states, homes=None):
             content = winner.content
             if home is not None:
                 content = record_for_leaf(content, winner.parsed, home,
-                                          leaf_org(state.path))
+                                          leaf_org(state.path),
+                                          (titles or {}).get(session_id))
             if dest == source and content == winner.content:
                 continue
             current = state.records.get(session_id)
@@ -1785,7 +1804,8 @@ def sync_once(root, execute=False, state_dir=None, app_running=None):
     state_dir = state_dir or default_state_dir()
     states = gather(root)
     plan = plan_sync(states, project_thread_homes(
-        states, state_dir, os.path.dirname(root), save=execute))
+        states, state_dir, os.path.dirname(root), save=execute),
+        project_session_titles(states, state_dir))
     log_plan_findings(plan)
     held = held_back_leaves(root, plan.leaves, app_running)
     tasks_plan = gather_scheduled_tasks(plan, state_dir, held, root)
@@ -2174,6 +2194,10 @@ def project_section_id(channel):
     return "cg-%s" % uuid.uuid5(PROJECT_SECTION_NAMESPACE, channel)
 
 
+_COORDINATOR_RE = re.compile(
+    rb'<relay from=\\?"coordinator\\?" session=\\?"session_([A-Za-z0-9]{8,64})\\?"')
+
+
 def read_project_thread(record_path, transcripts_root):
     """[project id, project name, createdAt] for a session a project started,
     False for any other session, None while it cannot tell yet."""
@@ -2213,7 +2237,11 @@ def read_project_thread(record_path, transcripts_root):
     created = record.get("createdAt")
     if isinstance(created, bool) or not isinstance(created, (int, float)):
         created = 0
-    return [channel.decode("ascii"), name, created]
+    # The claude.ai session that spawned it, if one did: a project thread's
+    # session hands work to local sessions this way.
+    coordinator = _COORDINATOR_RE.search(head)
+    coordinator = "cse_" + coordinator.group(1).decode("ascii") if coordinator else ""
+    return [channel.decode("ascii"), name, created, coordinator]
 
 
 def project_threads(leaves, state_dir, transcripts_root=None, save=False):
@@ -2237,6 +2265,8 @@ def project_threads(leaves, state_dir, transcripts_root=None, save=False):
     known = {}
     for session_id, leaf_paths in sorted(paths.items()):
         value = saved.get(session_id)
+        if isinstance(value, list) and len(value) == 3:
+            value = None  # saved before the thread was recorded: read it again
         if value is None:
             # Only the project's home org keeps the mark (record_for_leaf),
             # so a session is a project's if any leaf's copy says so.
@@ -2252,17 +2282,78 @@ def project_threads(leaves, state_dir, transcripts_root=None, save=False):
     projects = {}
     newest = {}
     for session_id, value in known.items():
-        if not isinstance(value, list) or len(value) != 3:
+        if not isinstance(value, list) or len(value) != 4:
             continue
-        channel, name, created = value
-        project = projects.setdefault(channel, {"name": name, "sessions": []})
+        channel, name, created, thread = value
+        project = projects.setdefault(channel, {"name": name, "sessions": [],
+                                                "threads": {}})
         project["sessions"].append(session_id)
+        project["threads"][session_id] = thread
         if created >= newest.get(channel, float("-inf")):
             newest[channel] = created
             project["name"] = name
     for project in projects.values():
         project["sessions"].sort()
     return projects
+
+
+# Each project gets an emoji in front of its section and its sessions' titles,
+# so its sessions can be told apart anywhere (2026-12-11). Chosen ones are in
+# PROJECT_EMOJIS_FILENAME ({project id: emoji}); a new project gets one from
+# the palette. Thread titles come from claude.ai, which only a signed-in
+# browser can read: PROJECT_TITLES_FILENAME ({claude.ai session id: title} of
+# each thread's session) is refreshed from there (README).
+PROJECT_EMOJIS_FILENAME = "project-emojis.json"
+PROJECT_TITLES_FILENAME = "project-thread-titles.json"
+PROJECT_EMOJI_PALETTE = ("\U0001F4D8", "\U0001F4D7", "\U0001F4D9", "\U0001F4D5",
+                         "\U0001F4D2", "\U0001F4D3")
+
+
+def project_emoji(channel, emojis):
+    chosen = emojis.get(channel)
+    if isinstance(chosen, str) and chosen:
+        return chosen
+    digest = hashlib.sha256(channel.encode("utf-8")).digest()
+    return PROJECT_EMOJI_PALETTE[digest[0] % len(PROJECT_EMOJI_PALETTE)]
+
+
+def with_project_emojis(projects, state_dir):
+    """The projects with each name led by the project's emoji."""
+    emojis = load_state_json(state_dir, PROJECT_EMOJIS_FILENAME)
+    out = {}
+    for channel, project in projects.items():
+        emoji = project_emoji(channel, emojis)
+        name = project["name"]
+        base = name[len(emoji):].lstrip() if name.startswith(emoji) else name
+        out[channel] = dict(project, emoji=emoji, base_name=base,
+                            name="%s %s" % (emoji, base))
+    return out
+
+
+def project_session_titles(states, state_dir):
+    """{session id: (emoji, thread title or None)} for every project session:
+    the title of the claude.ai thread it works for (its own session's, else
+    the session that spawned it)."""
+    leaves = [state.path for state in states]
+    # Read-only here: cmd_sync saves the cache once for every tree.
+    projects = project_threads(leaves, state_dir)
+    if not projects:
+        return {}
+    known = load_state_json(state_dir, PROJECT_TITLES_FILENAME)
+    own = {}
+    for state in states:
+        for session_id, item in state.records.items():
+            spawn = (item.parsed or {}).get("remoteControlSpawn")
+            if isinstance(spawn, dict) and isinstance(spawn.get("ccrSessionId"), str):
+                own.setdefault(session_id, spawn["ccrSessionId"])
+    titles = {}
+    for channel, project in with_project_emojis(projects, state_dir).items():
+        for session_id in project["sessions"]:
+            sid = session_id[len("local_"):] if session_id.startswith("local_") else session_id
+            title = known.get(own.get(sid, "")) or known.get(
+                project["threads"].get(session_id, ""))
+            titles[sid] = (project["emoji"], title if isinstance(title, str) and title else None)
+    return titles
 
 
 def project_section_ids(sections, projects):
@@ -2280,7 +2371,9 @@ def project_section_ids(sections, projects):
         own = project_section_id(channel)
         has_own = any(isinstance(section, dict) and section.get("id") == own
                       for section in sections if isinstance(sections, list))
-        ids[channel] = own if has_own else named.get(project["name"], own)
+        # A section named before the project had its emoji is the same one.
+        ids[channel] = own if has_own else named.get(
+            project["name"], named.get(project.get("base_name"), own))
     return ids
 
 
@@ -3253,7 +3346,8 @@ def cmd_sync(args):
             results = [sync_once(each, execute=execute, state_dir=state_dir)
                        for each in roots]
             leaves = [leaf for result in results for leaf in result.plan.leaves]
-            projects = project_threads(leaves, state_dir, save=execute)
+            projects = with_project_emojis(
+                project_threads(leaves, state_dir, save=execute), state_dir)
             app_plan, app_backup, app_applied = sync_app_files(
                 user_data, leaves, state_dir, execute=execute, projects=projects)
             ls_plan, ls_backup = sync_local_storage_presets(
@@ -3331,7 +3425,8 @@ def cmd_status(args, runner):
     if refused is not None:
         return refused
     states = gather(root)
-    plan = plan_sync(states, project_thread_homes(states, state_dir, os.path.dirname(root)))
+    plan = plan_sync(states, project_thread_homes(states, state_dir, os.path.dirname(root)),
+                     project_session_titles(states, state_dir))
     # A read-only look must surface exactly what a sync would complain about.
     log_plan_findings(plan)
     print("sessions root: %s" % root)

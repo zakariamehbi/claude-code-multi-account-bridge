@@ -5,6 +5,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
 import bridge_testlib as tl
 import bridge
@@ -68,7 +69,8 @@ class ProjectMirrorTest(unittest.TestCase):
         projects = self.threads()
 
         self.assertEqual(projects, {CHAN: {"name": "Sprout (renamed)",
-                                           "sessions": ["local_s1", "local_s2"]}})
+                                           "sessions": ["local_s1", "local_s2"],
+                                           "threads": {"local_s1": "", "local_s2": ""}}})
 
     def test_each_record_is_read_once(self):
         self.project_session("local_s1", "c1")
@@ -155,6 +157,22 @@ class ProjectMirrorTest(unittest.TestCase):
         self.assertEqual([g["id"] for g in scope["groups"]], ["cg-app"])
         self.assertEqual(scope["assignments"],
                          {"code:local_s1": "cg-app", "code:local_s2": "cg-app"})
+
+    def test_a_section_named_before_the_emoji_is_renamed_not_twinned(self):
+        self.project_session("local_s1", "c1", name="Sprout")
+        key = "%s/%s" % (A, ORG_A)
+        config = self.config()
+        prefs = config["preferences"]["epitaxyPrefs"]
+        prefs["dframe-code-sections"][key]["sections"].insert(2, {
+            "id": "cg-app", "kind": "manual", "name": "Sprout", "order": 2})
+        projects = bridge.with_project_emojis(self.threads(), self.state_dir)
+
+        bridge.mirror_projects(config, [(A, ORG_A)], projects)
+
+        sections = prefs["dframe-code-sections"][key]["sections"]
+        self.assertEqual([(s["id"], s.get("name")) for s in sections if s["id"] == "cg-app"],
+                         [("cg-app", projects[CHAN]["name"])])
+        self.assertEqual(len(sections), 4)
 
     def test_a_leaf_without_a_sidebar_yet_is_left_to_the_app(self):
         self.project_session("local_s1", "c1")
@@ -251,10 +269,8 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class ProjectThreadMarkTest(unittest.TestCase):
-    """Only the org that has the project keeps the session's project mark:
-    the sidebar hides marked sessions, so elsewhere it must go (2026-12-11:
-    the mirrored sections on claude2 showed empty)."""
+class TwoOrgsCase(unittest.TestCase):
+    """One leaf in each of two orgs; ORG_A is the project's home."""
 
     def setUp(self):
         self.base = tempfile.mkdtemp(prefix="bridge-test-")
@@ -285,6 +301,12 @@ class ProjectThreadMarkTest(unittest.TestCase):
                      "projectThreadChild": True, "rcChild": True}
         return {"sessionId": "local_%s" % tl.uid(7), "title": title,
                 "lastActivityAt": 1, "remoteControlSpawn": spawn}
+
+
+class ProjectThreadMarkTest(TwoOrgsCase):
+    """Only the org that has the project keeps the session's project mark:
+    the sidebar hides marked sessions, so elsewhere it must go (2026-12-11:
+    the mirrored sections on claude2 showed empty)."""
 
     def test_other_orgs_get_the_session_unmarked_and_it_settles(self):
         self.write(self.a, self.record(), 10 ** 18)
@@ -336,3 +358,75 @@ class ProjectThreadMarkTest(unittest.TestCase):
                                           os.path.join(self.base, "t"))
 
         self.assertEqual(projects[CHAN]["sessions"], ["local_%s" % tl.uid(7)])
+
+
+class ProjectTitleTest(TwoOrgsCase):
+    """Outside the project's org a project session is titled like its
+    claude.ai thread, with the project's emoji in front (2026-12-11)."""
+
+    def project(self, coordinator=None, title_source="auto"):
+        record = dict(self.record(), cwd=CWD, cliSessionId="c1", createdAt=5,
+                      title="Local session (from a project)", titleSource=title_source)
+        self.write(self.a, record, 10 ** 18)
+        path = bridge.transcript_path(os.path.join(self.base, "t"), CWD, "c1")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        relay = ('<relay from="coordinator" session="session_%s" reason="spawn">' % coordinator
+                 if coordinator else "")
+        with open(path, "w") as handle:
+            handle.write(json.dumps({"type": "user", "message": {"content": (
+                relay + '<project id="%s" type="project">' % CHAN)}}) + "\n")
+            handle.write(json.dumps({"append": 'Project: "Sprout" (id: `%s`)' % CHAN}))
+        self.patch = unittest.mock.patch.object(
+            bridge, "default_transcripts_root", lambda: os.path.join(self.base, "t"))
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def state(self, name, data):
+        os.makedirs(self.state_dir, exist_ok=True)
+        with open(os.path.join(self.state_dir, name), "w") as handle:
+            json.dump(data, handle)
+
+    def test_a_spawned_session_takes_its_coordinators_thread_title(self):
+        self.project(coordinator="01AW6onCoordinator")
+        self.state(bridge.PROJECT_TITLES_FILENAME, {"cse_01AW6onCoordinator": "Fix the audit"})
+        self.state(bridge.PROJECT_EMOJIS_FILENAME, {CHAN: "\U0001F331"})
+
+        self.sync()
+
+        self.assertEqual(self.read(self.b)["title"], "\U0001F331 Fix the audit")
+        self.assertEqual(self.read(self.a)["title"], "Local session (from a project)")
+        self.assertTrue(self.sync().plan.is_empty())
+
+    def test_a_threads_own_session_takes_its_own_title(self):
+        self.project(coordinator="01AW6onCoordinator")
+        self.state(bridge.PROJECT_TITLES_FILENAME, {"cse_1": "Own", "cse_01AW6onCoordinator": "Other"})
+
+        self.sync()
+
+        self.assertTrue(self.read(self.b)["title"].endswith(" Own"))
+
+    def test_without_a_known_title_the_emoji_leads_the_current_one(self):
+        self.project()
+
+        self.sync()
+
+        title = self.read(self.b)["title"]
+        self.assertIn(title[:1], "".join(bridge.PROJECT_EMOJI_PALETTE))
+        self.assertTrue(title.endswith(" Local session (from a project)"))
+        self.assertTrue(self.sync().plan.is_empty())
+
+    def test_a_title_the_user_typed_stays(self):
+        self.project(title_source="user")
+        self.state(bridge.PROJECT_TITLES_FILENAME, {"cse_1": "Own"})
+
+        self.sync()
+
+        self.assertEqual(self.read(self.b)["title"], "Local session (from a project)")
+
+    def test_sections_carry_the_emoji(self):
+        self.state(bridge.PROJECT_EMOJIS_FILENAME, {CHAN: "\U0001F331"})
+        projects = bridge.with_project_emojis(
+            {CHAN: {"name": "Sprout", "sessions": [], "threads": {}}}, self.state_dir)
+        self.assertEqual(projects[CHAN]["name"], "\U0001F331 Sprout")
+        self.assertEqual(bridge.with_project_emojis(projects, self.state_dir)[CHAN]["name"],
+                         "\U0001F331 Sprout")
