@@ -100,6 +100,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -3201,6 +3202,13 @@ def sync_local_storage_presets(user_data, state_dir, execute=False, app_running=
         stored = read_local_storage_presets(db)
         writes = plan_local_storage_presets(stored, file_lists)
         sidebar = plan_local_storage_projects(db, leaves, projects)
+        leader, saved_logins = sidebar_leader(state_dir)
+        follower = active_account(user_data)
+        if leader and follower and follower != leader:
+            leader_data = read_leader_local_storage(saved_logins, leader, library)
+            if leader_data:
+                writes, sidebar = plan_leader_order(db, follower, leader_data,
+                                                    writes, sidebar)
         plan = LocalStoragePlan(len(stored), len(writes) + len(sidebar), False, None)
         if execute and (writes or sidebar):
             paths = [os.path.join(directory, name) for name in os.listdir(directory)
@@ -3289,6 +3297,121 @@ def plan_local_storage_projects(db, leaves, projects, now_ms=None):
         writes[keys[0]] = dict(stored[0], value=mirrored[0], timestamp=stamp)
         writes[keys[1]] = dict(scopes, value=mirrored[1], timestamp=stamp)
     return writes
+
+
+# One account leads the sidebar's order (state dir "sidebar-leader.json":
+# {"account": "<uuid>"}). The window keeps that order in the loaded account's
+# own Local Storage, which the account switcher saves per account
+# (~/.claude-desktop-accounts/accounts/<uuid>/Local Storage) and swaps in on a
+# switch. So when another account is loaded, its Local Storage takes the
+# leader's order from the leader's saved copy, while the app is quit:
+#   - the folder/project groups ("LSS-persisted.code-projects-order.<account>"),
+#   - the environments (the "persisted.ccd-session-presets.<account>" list),
+#   - which groups and nested rows are collapsed (dframe-store state).
+# The rest of dframe-store (grouping, sort, sections) is synced per org with
+# claude.ai and the server copy wins on load, so it is set in the app instead.
+SIDEBAR_LEADER_FILENAME = "sidebar-leader.json"
+SAVED_LOGINS_DIR = os.path.expanduser("~/.claude-desktop-accounts/accounts")
+LOCAL_STORAGE_PROJECTS_ORDER = "LSS-persisted.code-projects-order."
+LEADER_STORE_KEYS = ("collapsedGroups", "openedGroups", "collapsedFamilies")
+
+
+def sidebar_leader(state_dir):
+    """(leader account, saved logins dir) from the state dir, or (None, None)."""
+    try:
+        with open(os.path.join(state_dir, SIDEBAR_LEADER_FILENAME)) as handle:
+            config = json.load(handle)
+    except (OSError, ValueError):
+        return None, None
+    account = config.get("account") if isinstance(config, dict) else None
+    if not (isinstance(account, str) and is_uuid(account)):
+        return None, None
+    saved = config.get("saved_logins")
+    saved = os.path.expanduser(saved) if isinstance(saved, str) else SAVED_LOGINS_DIR
+    return account.lower(), saved
+
+
+def read_leader_local_storage(saved_logins, leader, library):
+    """{"store", "projects", "presets"} from the leader's saved Local Storage,
+    read from a copy (opening it would write LevelDB's lock and log there);
+    None when there is none."""
+    source = os.path.join(saved_logins, leader, LOCAL_STORAGE_DIR)
+    if not os.path.isdir(source):
+        return None
+    scratch = tempfile.mkdtemp(prefix="bridge-leader-")
+    try:
+        copy = os.path.join(scratch, "leveldb")
+        shutil.copytree(source, copy, ignore=shutil.ignore_patterns("LOCK"))
+        db = LevelDB(copy, library)
+        try:
+            store = _read_local_storage_json(
+                db, LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_SIDEBAR_STORE.encode("ascii"))
+            projects = _read_local_storage_json(
+                db, LOCAL_STORAGE_ORIGIN + (LOCAL_STORAGE_PROJECTS_ORDER + leader).encode("ascii"))
+            presets = read_local_storage_presets(db).get(leader)
+        finally:
+            db.close()
+    except OSError:
+        return None
+    finally:
+        shutil.rmtree(scratch, True)
+    state = store.get("state") if store else None
+    return {"store": state if isinstance(state, dict) else {},
+            "projects": (projects or {}).get("value") if projects else None,
+            "presets": ((presets or {}).get("state") or {}).get("presets")}
+
+
+def follow_order(leader_items, own_items, key=lambda item: item):
+    """The leader's items in its order, then this account's own extras."""
+    seen = {key(item) for item in leader_items}
+    return list(leader_items) + [item for item in own_items if key(item) not in seen]
+
+
+def plan_leader_order(db, follower, leader_data, preset_writes, sidebar_writes,
+                      folder_exists=local_folder_exists, now_ms=None):
+    """Adds to preset_writes ({account: value}) and sidebar_writes ({key:
+    value}) what makes the follower's sidebar take the leader's order."""
+    stamp = int(time.time() * 1000) if now_ms is None else now_ms
+    leader_presets = leader_data.get("presets")
+    own = preset_writes.get(follower) or read_local_storage_presets(db).get(follower)
+    if isinstance(leader_presets, list) and own and isinstance(own.get("state"), dict):
+        current = own["state"].get("presets") or []
+        have = {preset_target_key(p) for p in current}
+        lead = [p for p in leader_presets if isinstance(p, dict)
+                and preset_target_key(p) is not None
+                and (folder_exists(p) or preset_target_key(p) in have)]
+        ordered = follow_order(lead, current, preset_target_key)
+        if ordered != current:
+            preset_writes[follower] = dict(own, state=dict(own["state"], presets=ordered))
+    leader_projects = leader_data.get("projects")
+    if isinstance(leader_projects, list):
+        key = LOCAL_STORAGE_ORIGIN + (LOCAL_STORAGE_PROJECTS_ORDER + follower).encode("ascii")
+        stored = sidebar_writes.get(key) or _read_local_storage_json(db, key)
+        current = stored.get("value") if stored else None
+        current = current if isinstance(current, list) else []
+        ordered = follow_order(leader_projects, current)
+        if ordered != current:
+            sidebar_writes[key] = dict(stored or {"tabId": ""}, value=ordered, timestamp=stamp)
+    lead_state = leader_data.get("store") or {}
+    store_key = LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_SIDEBAR_STORE.encode("ascii")
+    store = sidebar_writes.get(store_key) or _read_local_storage_json(db, store_key)
+    state = store.get("state") if store else None
+    if isinstance(state, dict):
+        changed = {}
+        for name in LEADER_STORE_KEYS:
+            value = lead_state.get(name)
+            if not isinstance(value, list):
+                continue
+            mine = state.get(name) if isinstance(state.get(name), list) else []
+            if name == "collapsedGroups" and isinstance(leader_projects, list):
+                # A group the leader has never listed keeps this account's state.
+                known = {"project-" + item for item in leader_projects}
+                value = follow_order(value, [g for g in mine if g not in known])
+            if value != mine:
+                changed[name] = value
+        if changed:
+            sidebar_writes[store_key] = dict(store, state=dict(state, **changed))
+    return preset_writes, sidebar_writes
 
 
 def format_local_storage_counts(plan):

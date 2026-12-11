@@ -634,3 +634,64 @@ class LocalStoragePresetsTest(unittest.TestCase):
         stored = bridge.read_local_storage_presets(db)
         db.close()
         self.assertEqual([p["id"] for p in stored[B]["state"]["presets"]], ["a1"])
+
+
+class _FakeLocalStorage(object):
+    """Just the prefix scan LevelDB gives, over already-encoded values."""
+
+    def __init__(self, values):
+        self.values = {bridge.LOCAL_STORAGE_ORIGIN + key.encode(): bridge.encode_local_storage(
+            json.dumps(value)) for key, value in values.items()}
+
+    def items(self, prefix):
+        for key in sorted(self.values):
+            if key.startswith(prefix):
+                yield key, self.values[key]
+
+
+class LeaderOrderTest(unittest.TestCase):
+    """2026-12-11: Zak wants both accounts' sidebars in the same order, the
+    first account's winning."""
+
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="bridge-test-")
+        self.addCleanup(shutil.rmtree, self.base, True)
+
+    def follower(self, presets, projects, collapsed):
+        return _FakeLocalStorage({
+            bridge.LOCAL_STORAGE_PRESETS + B: {"state": {"presets": presets}, "version": 4},
+            bridge.LOCAL_STORAGE_PROJECTS_ORDER + B: {"value": projects, "tabId": "", "timestamp": 1},
+            bridge.LOCAL_STORAGE_SIDEBAR_STORE: {"state": {"collapsedGroups": collapsed,
+                                                           "groupByByMode": {}}, "version": 1}})
+
+    def test_the_follower_takes_the_leaders_order_and_keeps_its_extras(self):
+        here = self.base
+        db = self.follower([_env("b-only", "/root/b", 9, kind="ssh"), _env("x", here, 8)],
+                           ["mine", "p2", "p1"], ["project-p1", "project-mine"])
+        leader = {"presets": [_env("x2", here + "/", 1), _env("y", "/root/y", 2, kind="ssh")],
+                  "projects": ["p1", "p2"],
+                  "store": {"collapsedGroups": ["project-p2"], "collapsedFamilies": ["code:s1"],
+                            "groupByByMode": {"code": "project"}}}
+
+        presets, sidebar = bridge.plan_leader_order(db, B, leader, {}, {}, now_ms=5)
+
+        self.assertEqual([p["id"] for p in presets[B]["state"]["presets"]], ["x2", "y", "b-only"])
+        order = sidebar[bridge.LOCAL_STORAGE_ORIGIN + (bridge.LOCAL_STORAGE_PROJECTS_ORDER + B).encode()]
+        self.assertEqual((order["value"], order["timestamp"]), (["p1", "p2", "mine"], 5))
+        state = sidebar[bridge.LOCAL_STORAGE_ORIGIN + b"dframe-store"]["state"]
+        self.assertEqual(state["collapsedGroups"], ["project-p2", "project-mine"])
+        self.assertEqual(state["collapsedFamilies"], ["code:s1"])
+        self.assertEqual(state["groupByByMode"], {})  # claude.ai syncs this one
+
+    def test_a_follower_already_in_order_gets_nothing(self):
+        db = self.follower([_env("x", self.base, 1)], ["p1"], ["project-p1"])
+        leader = {"presets": [_env("x", self.base, 1)], "projects": ["p1"],
+                  "store": {"collapsedGroups": ["project-p1"]}}
+        self.assertEqual(bridge.plan_leader_order(db, B, leader, {}, {}), ({}, {}))
+
+    def test_no_leader_file_means_no_leader(self):
+        self.assertEqual(bridge.sidebar_leader(self.base), (None, None))
+        with open(os.path.join(self.base, bridge.SIDEBAR_LEADER_FILENAME), "w") as handle:
+            json.dump({"account": A.upper(), "saved_logins": "~/saved"}, handle)
+        self.assertEqual(bridge.sidebar_leader(self.base),
+                         (A, os.path.expanduser("~/saved")))

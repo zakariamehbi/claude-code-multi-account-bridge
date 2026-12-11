@@ -306,6 +306,18 @@ per-account state that is yours rather than the server's:
 | Session presets (environments) | `ccd-session-presets.json` | union by `id`, newest `lastUsedAt` wins; written while the app runs; a delete stays in its account (delete it in each) |
 | MCP tool toggles | `mcp-user-tool-toggles.json` | merged as a set; removals carry across |
 | Environments the window shows | Local Storage `persisted.ccd-session-presets.<account>` | union by target folder, newest `lastUsedAt` wins; only while the app is quit; needs `brew install leveldb` |
+| The window's sidebar order | Local Storage `LSS-persisted.code-projects-order.<account>`, the environments list, `dframe-store` collapsed groups and rows | one account leads (see below); only while the app is quit |
+
+**One sidebar order.** Put `{"account": "<uuid>"}` in `sidebar-leader.json` in
+the state dir and that account's order wins: whenever another account is
+loaded and the app is quit (the account switcher runs `sync` right after the
+swap), its folder/project groups, environments and collapsed groups/rows are
+put in the leader's order, read from the leader's saved Local Storage
+(`~/.claude-desktop-accounts/accounts/<uuid>/Local Storage`, or
+`"saved_logins"` in the same file). What only the other account has keeps its
+place after the leader's. Grouping, sort and sections are synced per org with
+claude.ai and the server copy wins on load, so set those in the app (the
+sidebar's Group and sort menu) in each account.
 
 The leaf folders follow the scheduled-tasks rule: the loaded account's folders
 wait until the app quits. `claude_desktop_config.json` and
