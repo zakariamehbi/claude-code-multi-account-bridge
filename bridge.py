@@ -2167,10 +2167,30 @@ def project_threads(leaves, state_dir, transcripts_root=None, save=False):
     return projects
 
 
-def with_project_sections(sections, projects):
+def project_section_ids(sections, projects):
+    """{channel: section id} for one sidebar: a manual section already named
+    after the project (say, one made in the app, which the app syncs to the
+    server for the signed-in org) is reused instead of adding a twin."""
+    named = {}
+    for section in sections if isinstance(sections, list) else []:
+        if (isinstance(section, dict) and section.get("kind") == "manual"
+                and isinstance(section.get("id"), str)
+                and isinstance(section.get("name"), str)):
+            named.setdefault(section["name"], section["id"])
+    ids = {}
+    for channel, project in projects.items():
+        own = project_section_id(channel)
+        has_own = any(isinstance(section, dict) and section.get("id") == own
+                      for section in sections if isinstance(sections, list))
+        ids[channel] = own if has_own else named.get(project["name"], own)
+    return ids
+
+
+def with_project_sections(sections, projects, ids=None):
     """The sidebar's section list with one manual section per project, new
     ones placed just above the built-in session list like a section the app
     makes. Returns the list unchanged (same object) when nothing is missing."""
+    ids = ids or project_section_ids(sections, projects)
     out = [dict(section) if isinstance(section, dict) else section
            for section in sections]
     by_id = {section.get("id"): section for section in out if isinstance(section, dict)}
@@ -2178,7 +2198,7 @@ def with_project_sections(sections, projects):
     missing = []
     for channel, project in sorted(projects.items(),
                                    key=lambda item: (item[1]["name"].lower(), item[0])):
-        section_id = project_section_id(channel)
+        section_id = ids[channel]
         section = by_id.get(section_id)
         if section is None:
             missing.append(dict(MANUAL_SECTION, id=section_id, name=project["name"],
@@ -2208,7 +2228,7 @@ def with_project_sections(sections, projects):
     return out if changed else sections
 
 
-def with_project_assignments(scope, projects):
+def with_project_assignments(scope, projects, ids=None):
     """A leaf's dframe-group-scopes value with every project's section listed
     and every unfiled session of the project filed under it."""
     out = dict(scope) if isinstance(scope, dict) else {}
@@ -2217,7 +2237,7 @@ def with_project_assignments(scope, projects):
     assignments = dict(out.get("assignments")) if isinstance(out.get("assignments"), dict) else {}
     by_id = {group.get("id"): group for group in groups if isinstance(group, dict)}
     for channel, project in sorted(projects.items()):
-        group_id = project_section_id(channel)
+        group_id = (ids or {}).get(channel) or project_section_id(channel)
         group = by_id.get(group_id)
         if group is None:
             groups.append({"id": group_id, "name": project["name"], "mode": "code"})
@@ -2249,11 +2269,12 @@ def mirror_projects(config, account_orgs, projects):
         value = sections_node.get(key)
         if not isinstance(value, dict) or not isinstance(value.get("sections"), list):
             continue
-        sections = with_project_sections(value["sections"], projects)
+        ids = project_section_ids(value["sections"], projects)
+        sections = with_project_sections(value["sections"], projects, ids)
         if sections is not value["sections"]:
             sections_node[key] = dict(value, sections=sections)
             changed.append(("project-sections", key))
-        scope = with_project_assignments(scopes_node.get(key), projects)
+        scope = with_project_assignments(scopes_node.get(key), projects, ids)
         if scope is not scopes_node.get(key):
             scopes_node[key] = scope
             changed.append(("project-assignments", key))

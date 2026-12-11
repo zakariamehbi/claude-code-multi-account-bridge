@@ -132,6 +132,30 @@ class ProjectMirrorTest(unittest.TestCase):
         self.assertEqual(scope["assignments"], {"code:local_s1": "cg-mine"})
         self.assertEqual(len(scope["groups"]), 2)
 
+    def test_a_section_made_in_the_app_for_the_project_is_reused(self):
+        # The signed-in org's sidebar is synced to the server, so the mirror
+        # there is made with the app's own section (2026-12-11); a twin
+        # section with the bridge's id must not appear next to it.
+        self.project_session("local_s1", "c1", name="Sprout")
+        self.project_session("local_s2", "c2", name="Sprout")
+        key = "%s/%s" % (A, ORG_A)
+        config = self.config({key: {"groups": [{"id": "cg-app", "name": "Sprout",
+                                                "mode": "code"}],
+                                    "assignments": {"code:local_s1": "cg-app"},
+                                    "order": {}}})
+        prefs = config["preferences"]["epitaxyPrefs"]
+        prefs["dframe-code-sections"][key]["sections"].insert(2, {
+            "id": "cg-app", "kind": "manual", "name": "Sprout", "order": 2})
+
+        bridge.mirror_projects(config, [(A, ORG_A)], self.threads())
+
+        self.assertEqual([s["id"] for s in prefs["dframe-code-sections"][key]["sections"]],
+                         ["pinned", "routines", "cg-app", "sessions"])
+        scope = prefs["dframe-group-scopes"][key]
+        self.assertEqual([g["id"] for g in scope["groups"]], ["cg-app"])
+        self.assertEqual(scope["assignments"],
+                         {"code:local_s1": "cg-app", "code:local_s2": "cg-app"})
+
     def test_a_leaf_without_a_sidebar_yet_is_left_to_the_app(self):
         self.project_session("local_s1", "c1")
         config = {"preferences": {"epitaxyPrefs": {"dframe-code-sections": {}}}}

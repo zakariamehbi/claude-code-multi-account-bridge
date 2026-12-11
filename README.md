@@ -156,7 +156,12 @@ becomes a manual sidebar section with that name, holding its sessions, in every
 account/org: in `claude_desktop_config.json` and in the window's Local
 Storage, both only while the app is quit. The window's own store
 (`dframe-store`: `codeSidebarByScope`, `customGroupsByScope`) wins over its
-`LSS-persisted.dframe-*` copies and the config on load, so all three get it. The section id is derived from the project id, and its name follows the
+`LSS-persisted.dframe-*` copies and the config on load, so all three get it.
+The signed-in org's sidebar is also synced to claude.ai
+(`/api/claude_code/organizations/<org>/user_settings`) and the server copy
+wins there, so for that org make the sections in the app (sidebar tools or
+by hand) with the project's exact name: the mirror reuses a manual section
+with that name instead of adding its own. The section id is derived from the project id, and its name follows the
 project's newest session. A session you file elsewhere stays there;
 a mirrored section you delete comes back while its project has sessions. What
 each session belongs to never changes, so it is read once and kept in
