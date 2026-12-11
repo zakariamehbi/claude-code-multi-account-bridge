@@ -153,9 +153,10 @@ Mac do reach every leaf (`remoteControlSpawn.projectThreadChild`), and each
 one's CLI transcript (`~/.claude/projects/<folder>/<cliSessionId>.jsonl`) names
 its project (`<project id="chan_…">`, `Project: "<name>"`). So every project
 becomes a manual sidebar section with that name, holding its sessions, in every
-account/org: in `claude_desktop_config.json` and in the window's copy in Local
-Storage (`LSS-persisted.dframe-code-sections` / `dframe-group-scopes`), both
-only while the app is quit. The section id is derived from the project id, and its name follows the
+account/org: in `claude_desktop_config.json` and in the window's Local
+Storage, both only while the app is quit. The window's own store
+(`dframe-store`: `codeSidebarByScope`, `customGroupsByScope`) wins over its
+`LSS-persisted.dframe-*` copies and the config on load, so all three get it. The section id is derived from the project id, and its name follows the
 project's newest session. A session you file elsewhere stays there;
 a mirrored section you delete comes back while its project has sessions. What
 each session belongs to never changes, so it is read once and kept in

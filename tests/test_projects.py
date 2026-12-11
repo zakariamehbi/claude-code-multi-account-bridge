@@ -168,6 +168,15 @@ class ProjectMirrorTest(unittest.TestCase):
         db.put(sections_key, bridge.encode_local_storage(json.dumps(
             {"value": {"%s/%s" % (A, ORG_A): {"sections": builtin_sections()}},
              "tabId": "", "timestamp": 1})))
+        # The window's own store wins over the LSS copies on load (2026-12-11:
+        # a mirror missing from it vanished from the loaded account).
+        store_key = bridge.LOCAL_STORAGE_ORIGIN + b"dframe-store"
+        db.put(store_key, bridge.encode_local_storage(json.dumps({"state": {
+            "sidebarWidth": 262,
+            "codeSidebarByScope": {"%s/%s" % (A, ORG_A): {"sections": builtin_sections(),
+                                                          "prefsSeeded": True}},
+            "customGroupsByScope": {"%s/%s" % (A, ORG_A): {
+                "groups": [], "assignments": {}, "order": {}}}}, "version": 3})))
         db.close()
         projects = self.threads()
 
@@ -185,7 +194,14 @@ class ProjectMirrorTest(unittest.TestCase):
         finally:
             db.close()
         key = "%s/%s" % (A, ORG_A)
-        self.assertEqual((plan.writes, again.writes), (2, 0))
+        self.assertEqual((plan.writes, again.writes), (3, 0))
+        state = stored[store_key]["state"]
+        self.assertEqual((state["sidebarWidth"], stored[store_key]["version"]), (262, 3))
+        self.assertEqual(state["customGroupsByScope"][key]["assignments"],
+                         {"code:local_s1": bridge.project_section_id(CHAN)})
+        self.assertEqual([s["id"] for s in state["codeSidebarByScope"][key]["sections"]],
+                         ["pinned", "routines", bridge.project_section_id(CHAN), "sessions"])
+        self.assertTrue(state["codeSidebarByScope"][key]["prefsSeeded"])
         self.assertGreater(stored[scopes_key]["timestamp"], 1)
         self.assertEqual(stored[scopes_key]["value"][key]["assignments"],
                          {"code:local_s1": bridge.project_section_id(CHAN)})

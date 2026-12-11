@@ -2962,44 +2962,74 @@ def sync_local_storage_presets(user_data, state_dir, execute=False, app_running=
     return plan, backup
 
 
-# The window keeps its own copy of the sidebar prefs in Local Storage, as
-# {"value": ..., "tabId": "", "timestamp": ms}, next to the app config's.
+# The window keeps the sidebar in its own store, Local Storage "dframe-store"
+# ({"state": {..., "codeSidebarByScope", "customGroupsByScope"}, "version"}),
+# and only mirrors it to "LSS-persisted.dframe-code-sections" /
+# "LSS-persisted.dframe-group-scopes" ({"value", "tabId", "timestamp"}). On
+# load the store wins for a scope it already has (2026-12-11: the mirror written
+# only to the LSS keys and the app config was dropped for the loaded account),
+# so the mirror goes into all three.
 LOCAL_STORAGE_SIDEBAR = ("LSS-persisted.dframe-code-sections",
                          "LSS-persisted.dframe-group-scopes")
+LOCAL_STORAGE_SIDEBAR_STORE = "dframe-store"
+
+
+def _read_local_storage_json(db, key):
+    """The parsed object at exactly this key; None when absent, False when
+    it is not an object this tool understands."""
+    for found, value in db.items(key):
+        if found != key:
+            continue
+        try:
+            parsed = json.loads(decode_local_storage(value))
+        except ValueError:
+            return False
+        return parsed if isinstance(parsed, dict) else False
+    return None
+
+
+def _mirror_sidebar_maps(sections, scopes, account_orgs, projects):
+    """Mirror into a (sections by scope, groups by scope) pair; returns the
+    new pair, or None when nothing changes."""
+    config = {"preferences": {"epitaxyPrefs": {
+        "dframe-code-sections": dict(sections), "dframe-group-scopes": dict(scopes)}}}
+    if not mirror_projects(config, account_orgs, projects):
+        return None
+    prefs = config["preferences"]["epitaxyPrefs"]
+    return prefs["dframe-code-sections"], prefs["dframe-group-scopes"]
 
 
 def plan_local_storage_projects(db, leaves, projects, now_ms=None):
-    """{Local Storage key: new value} for the window's sidebar copy."""
+    """{Local Storage key: new value} for the window's sidebar."""
     if not projects:
         return {}
-    keys = [LOCAL_STORAGE_ORIGIN + name.encode("ascii") for name in LOCAL_STORAGE_SIDEBAR]
-    stored = {}
-    for key in keys:
-        for found, value in db.items(key):
-            if found != key:
-                continue
-            try:
-                parsed = json.loads(decode_local_storage(value))
-            except ValueError:
-                return {}
-            if not isinstance(parsed, dict) or not isinstance(parsed.get("value"), dict):
-                return {}
-            stored[key] = parsed
-    if keys[0] not in stored:
-        return {}  # the window has not saved a sidebar yet
-    scopes = stored.get(keys[1]) or {"value": {}, "tabId": ""}
-    config = {"preferences": {"epitaxyPrefs": {
-        "dframe-code-sections": dict(stored[keys[0]]["value"]),
-        "dframe-group-scopes": dict(scopes["value"])}}}
     _, account_orgs = _accounts_and_orgs(leaves)
-    changed = {scope for scope, _ in mirror_projects(config, account_orgs, projects)}
-    if not changed:
-        return {}
-    prefs = config["preferences"]["epitaxyPrefs"]
-    stamp = int(time.time() * 1000) if now_ms is None else now_ms
-    return {keys[0]: dict(stored[keys[0]], value=prefs["dframe-code-sections"],
-                          timestamp=stamp),
-            keys[1]: dict(scopes, value=prefs["dframe-group-scopes"], timestamp=stamp)}
+    writes = {}
+    store_key = LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_SIDEBAR_STORE.encode("ascii")
+    store = _read_local_storage_json(db, store_key)
+    state = store.get("state") if store else None
+    if (isinstance(state, dict) and isinstance(state.get("codeSidebarByScope"), dict)
+            and isinstance(state.get("customGroupsByScope", {}), dict)):
+        mirrored = _mirror_sidebar_maps(state["codeSidebarByScope"],
+                                        state.get("customGroupsByScope", {}),
+                                        account_orgs, projects)
+        if mirrored is not None:
+            writes[store_key] = dict(store, state=dict(
+                state, codeSidebarByScope=mirrored[0], customGroupsByScope=mirrored[1]))
+    keys = [LOCAL_STORAGE_ORIGIN + name.encode("ascii") for name in LOCAL_STORAGE_SIDEBAR]
+    stored = [_read_local_storage_json(db, key) for key in keys]
+    if (not stored[0] or not isinstance(stored[0].get("value"), dict)
+            or stored[1] is False
+            or (stored[1] and not isinstance(stored[1].get("value"), dict))):
+        return writes  # the window has not saved a sidebar there yet
+    scopes = stored[1] or {"value": {}, "tabId": ""}
+    mirrored = _mirror_sidebar_maps(stored[0]["value"], scopes["value"],
+                                    account_orgs, projects)
+    if mirrored is not None:
+        stamp = int(time.time() * 1000) if now_ms is None else now_ms
+        writes[keys[0]] = dict(stored[0], value=mirrored[0], timestamp=stamp)
+        writes[keys[1]] = dict(scopes, value=mirrored[1], timestamp=stamp)
+    return writes
 
 
 def format_local_storage_counts(plan):
