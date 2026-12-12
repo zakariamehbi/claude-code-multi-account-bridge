@@ -307,6 +307,8 @@ per-account state that is yours rather than the server's:
 | MCP tool toggles | `mcp-user-tool-toggles.json` | merged as a set; removals carry across |
 | Environments the window shows | Local Storage `persisted.ccd-session-presets.<account>` | union by target folder, newest `lastUsedAt` wins; only while the app is quit; needs `brew install leveldb` |
 | The window's sidebar order | Local Storage `LSS-persisted.code-projects-order.<account>`, the environments list, `dframe-store` collapsed groups and rows | one account leads (see below); only while the app is quit |
+| Starred environments, display settings (code font size and the other editor preferences, chat font, focus view, links in the preview) | Local Storage `epitaxy-starred-environment-ids`, `epitaxy-editor-prefs`, three `LSS-` keys | the leading account's; a setting it never touched keeps this account's value; only while the app is quit |
+| Unread marks and unsent text drafts of local threads | Local Storage `epitaxy-unread-v1`, `composer-draft:epitaxy-local_*` | both ways, against what each account held after its last sync (`thread-marks.json` in the state dir, mode 0600: it holds drafts); read or sent in one is cleared in the other; only while the app is quit. Unread marks of archived threads and drafts with attachments stay where they are |
 
 **One sidebar order.** Put `{"account": "<uuid>"}` in `sidebar-leader.json` in
 the state dir and that account's order wins: whenever another account is
@@ -320,7 +322,9 @@ grouped, sorted, shown and collapsed follows too. claude.ai keeps a copy of
 those per org that wins on load, so the bridge also sets the mark the app uses
 for an edit not uploaded yet (`ccd-sync-pending:ccd/dframe-store`): the window
 then keeps the local sidebar and uploads it. A sidebar edit made for that org
-on another computer and not yet seen here is overwritten in that case.
+on another computer and not yet seen here is overwritten in that case. The
+editor preferences are synced the same way and get the same mark. Without
+`sidebar-leader.json` none of this, unread marks and drafts included, runs.
 
 The leaf folders follow the scheduled-tasks rule: the loaded account's folders
 wait until the app quits. `claude_desktop_config.json` and

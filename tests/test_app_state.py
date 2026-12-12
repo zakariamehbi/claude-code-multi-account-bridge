@@ -744,3 +744,119 @@ class LeaderOrderTest(unittest.TestCase):
             json.dump({"account": A.upper(), "saved_logins": "~/saved"}, handle)
         self.assertEqual(bridge.sidebar_leader(self.base),
                          (A, os.path.expanduser("~/saved")))
+
+
+class LeaderSettingsTest(unittest.TestCase):
+    """2026-12-12: starred environments and display settings follow the leader."""
+
+    def storage(self, **extra):
+        values = {bridge.LOCAL_STORAGE_SYNC_OWNER: B, bridge.LOCAL_STORAGE_SYNC_ORG: "org2",
+                  bridge.LOCAL_STORAGE_STARS: ["machine-preset:old"],
+                  bridge.LOCAL_STORAGE_EDITOR_PREFS: {
+                      "state": {"codeFontSize": None, "chatTextSize": "m"}, "version": 0}}
+        values.update(extra)
+        return _FakeLocalStorage(values)
+
+    def test_stars_and_display_follow_and_untouched_settings_stay(self):
+        focus, links, _ = bridge.LEADER_SETTINGS
+        db = self.storage(**{links: {"value": True, "tabId": "", "timestamp": 1}})
+        leader = {"stars": ["machine-preset:a"], "settings": {focus: True},
+                  "prefs": {"codeFontSize": 20}}
+        writes = {}
+        bridge.plan_leader_settings(db, B, leader, writes, now_ms=7)
+
+        origin = bridge.LOCAL_STORAGE_ORIGIN
+        self.assertEqual(writes, {
+            origin + bridge.LOCAL_STORAGE_STARS.encode(): ["machine-preset:a"],
+            origin + focus.encode(): {"value": True, "tabId": "", "timestamp": 7},
+            origin + bridge.LOCAL_STORAGE_EDITOR_PREFS.encode(): {
+                "state": {"codeFontSize": 20, "chatTextSize": "m"}, "version": 0},
+            origin + bridge.LOCAL_STORAGE_PREFS_PENDING.encode(): B + "/org2"})
+
+    def test_editor_prefs_wait_when_the_sync_is_another_accounts(self):
+        db = self.storage(**{bridge.LOCAL_STORAGE_SYNC_OWNER: A})
+        writes = {}
+        bridge.plan_leader_settings(db, B, {"prefs": {"codeFontSize": 20}}, writes)
+        self.assertEqual(writes, {})
+
+
+class ThreadMarksTest(unittest.TestCase):
+    """Unread marks and drafts: what one account adds or clears reaches the
+    other, whichever was used last."""
+
+    T1, T2, OLD = ["local_" + c * 8 + "-1111-4111-8111-111111111111" for c in "abc"]
+
+    def storage(self, account, unread=(), drafts=None, **extra):
+        values = {bridge.LOCAL_STORAGE_SYNC_OWNER: account,
+                  bridge.LOCAL_STORAGE_UNREAD: {"version": 0, "state": {
+                      "unreadIds": list(unread), "explicitUnreadIds": [],
+                      "stoppedRuns": [{"sessionId": self.T1}], "reviewedIds": ["r"]}}}
+        for thread, draft in (drafts or {}).items():
+            values[bridge.LOCAL_STORAGE_DRAFT + thread] = dict(
+                {"text": "", "files": [], "snippets": [], "owner": account}, **draft)
+        values.update(extra)
+        return _FakeLocalStorage(values)
+
+    def sync(self, loaded, db, other, other_db, state):
+        writes = {}
+        new = bridge.plan_thread_marks(
+            db, loaded, {other: bridge.read_thread_marks(other_db, other)}, state, writes,
+            lambda thread: thread == self.OLD)
+        for key, value in writes.items():
+            if value is bridge.DELETED:
+                del db.values[key]
+            else:
+                db.values[key] = bridge.encode_local_storage(json.dumps(value))
+        return json.loads(json.dumps(new)), writes
+
+    def unread(self, db):
+        return bridge._read_local_storage_json(
+            db, bridge.LOCAL_STORAGE_ORIGIN + b"epitaxy-unread-v1")["state"]
+
+    def draft(self, db, thread):
+        return bridge._read_local_storage_json(
+            db, bridge.LOCAL_STORAGE_ORIGIN + (bridge.LOCAL_STORAGE_DRAFT + thread).encode())
+
+    def test_first_sync_is_a_union_of_open_threads_then_reads_carry_back(self):
+        a = self.storage(A, [self.T1, self.OLD])
+        b = self.storage(B, [self.T2, "session_cloud"])
+        state, _ = self.sync(B, b, A, a, {})
+        self.assertEqual(self.unread(b)["unreadIds"], [self.T2, "session_cloud", self.T1])
+
+        # T1 is read in B, then A is loaded.
+        b = self.storage(B, [self.T2, "session_cloud"])
+        state, _ = self.sync(A, a, B, b, state)
+        self.assertEqual(self.unread(a)["unreadIds"], [self.OLD, self.T2])
+        self.assertEqual(self.unread(a)["stoppedRuns"], [])
+        self.assertEqual(self.unread(a)["reviewedIds"], ["r"])
+        _, writes = self.sync(A, a, B, b, state)
+        self.assertEqual(writes, {})
+
+    def test_a_draft_gets_the_new_owner_and_a_sent_one_disappears(self):
+        a = self.storage(A, drafts={self.T1: {"text": "hello"}})
+        b = self.storage(B)
+        state, _ = self.sync(B, b, A, a, {})
+        self.assertEqual(self.draft(b, self.T1)["text"], "hello")
+        self.assertEqual(self.draft(b, self.T1)["owner"], B)
+
+        b = self.storage(B)  # sent from B
+        self.sync(A, a, B, b, state)
+        self.assertIsNone(self.draft(a, self.T1))
+
+    def test_a_draft_with_attachments_is_neither_carried_nor_overwritten(self):
+        a = self.storage(A, drafts={self.T1: {"text": "from a"},
+                                    self.T2: {"text": "x", "files": [{"n": 1}]}})
+        b = self.storage(B, drafts={self.T1: {"text": "mine", "snippets": [{"id": 1}]}})
+        state, writes = self.sync(B, b, A, a, {})
+        self.assertEqual(writes, {})
+        # Not having it in B must not count as "sent from B".
+        _, writes = self.sync(A, a, B, b, state)
+        self.assertEqual(writes, {})
+
+    def test_a_signed_out_storage_clears_nothing(self):
+        a = self.storage(A, [self.T1])
+        state, _ = self.sync(A, a, B, self.storage(B, [self.T1]), {})
+        self.assertIsNone(bridge.read_thread_marks(_FakeLocalStorage({}), B))
+        writes = {}
+        new = bridge.plan_thread_marks(a, A, {B: None}, state, writes, lambda thread: False)
+        self.assertEqual((writes, new["shared"]["unread"]), ({}, {self.T1: True}))

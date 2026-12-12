@@ -3093,6 +3093,8 @@ class LevelDB(object):
                 ("leveldb_put", None, [ptr, ptr, ctypes.c_char_p, size,
                                        ctypes.c_char_p, size,
                                        ctypes.POINTER(ctypes.c_char_p)]),
+                ("leveldb_delete", None, [ptr, ptr, ctypes.c_char_p, size,
+                                          ctypes.POINTER(ctypes.c_char_p)]),
                 ("leveldb_create_iterator", ptr, [ptr, ptr]),
                 ("leveldb_iter_destroy", None, [ptr]),
                 ("leveldb_iter_seek", None, [ptr, ctypes.c_char_p, size]),
@@ -3137,6 +3139,16 @@ class LevelDB(object):
         error = c.c_char_p()
         lib.leveldb_put(self._db, options, key, len(key), value, len(value),
                         c.byref(error))
+        lib.leveldb_writeoptions_destroy(options)
+        if error.value:
+            raise OSError(error.value.decode("utf-8", "replace"))
+
+    def delete(self, key):
+        c, lib = self._c, self._lib
+        options = lib.leveldb_writeoptions_create()
+        lib.leveldb_writeoptions_set_sync(options, 1)
+        error = c.c_char_p()
+        lib.leveldb_delete(self._db, options, key, len(key), c.byref(error))
         lib.leveldb_writeoptions_destroy(options)
         if error.value:
             raise OSError(error.value.decode("utf-8", "replace"))
@@ -3204,11 +3216,18 @@ def sync_local_storage_presets(user_data, state_dir, execute=False, app_running=
         sidebar = plan_local_storage_projects(db, leaves, projects)
         leader, saved_logins = sidebar_leader(state_dir)
         follower = active_account(user_data)
-        if leader and follower and follower != leader:
-            leader_data = read_leader_local_storage(saved_logins, leader, library)
+        marks_state = marks_before = None
+        if leader and follower:
+            saved = read_saved_logins(saved_logins, follower, leader, library)
+            leader_data = (saved.get(leader) or {}).get("sidebar")
             if leader_data:
                 writes, sidebar = plan_leader_order(db, follower, leader_data,
                                                     writes, sidebar, leader=leader)
+                plan_leader_settings(db, follower, leader_data, sidebar)
+            marks_before = load_state_json(state_dir, THREAD_MARKS_FILENAME)
+            marks_state = plan_thread_marks(
+                db, follower, {account: data["marks"] for account, data in saved.items()},
+                marks_before, sidebar, lambda thread: thread_archived(leaves, thread))
         plan = LocalStoragePlan(len(stored), len(writes) + len(sidebar), False, None)
         if execute and (writes or sidebar):
             paths = [os.path.join(directory, name) for name in os.listdir(directory)
@@ -3221,11 +3240,16 @@ def sync_local_storage_presets(user_data, state_dir, execute=False, app_running=
                 text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
                 db.put(prefix + account.encode("ascii"), encode_local_storage(text))
             for key, value in sorted(sidebar.items()):
+                if value is DELETED:
+                    db.delete(key)
+                    continue
                 # A plain string is stored as it is (the app's sync mark).
                 text = value if isinstance(value, str) else json.dumps(
                     value, ensure_ascii=False, separators=(",", ":"))
                 db.put(key, encode_local_storage(text))
             backup = backup.path
+        if execute and marks_state is not None and marks_state != marks_before:
+            save_thread_marks(state_dir, marks_state)
     finally:
         db.close()
     return plan, backup
@@ -3326,6 +3350,15 @@ LEADER_VIEW_KEYS = ("groupBy", "sortBy", "ascending", "show", "collapsed")
 LOCAL_STORAGE_SYNC_OWNER = "ccd-sync-owner"
 LOCAL_STORAGE_SYNC_ORG = "ccd-sync-org"
 LOCAL_STORAGE_SIDEBAR_PENDING = "ccd-sync-pending:ccd/" + LOCAL_STORAGE_SIDEBAR_STORE
+# The leader also sets the starred environments and the display settings. The
+# editor preferences are synced with claude.ai like the sidebar's view, so they
+# need the same mark; the others are only kept on this computer.
+LOCAL_STORAGE_STARS = "epitaxy-starred-environment-ids"
+LOCAL_STORAGE_EDITOR_PREFS = "epitaxy-editor-prefs"
+LOCAL_STORAGE_PREFS_PENDING = "ccd-sync-pending:ccd/" + LOCAL_STORAGE_EDITOR_PREFS
+LEADER_SETTINGS = ("LSS-persisted.epitaxy-default-view-is-focus",
+                   "LSS-persisted.epitaxy-transcript-links-in-preview",
+                   "LSS-customStyles:chatFont")
 
 
 def sidebar_leader(state_dir):
@@ -3343,34 +3376,56 @@ def sidebar_leader(state_dir):
     return account.lower(), saved
 
 
-def read_leader_local_storage(saved_logins, leader, library):
-    """{"store", "projects", "presets"} from the leader's saved Local Storage,
-    read from a copy (opening it would write LevelDB's lock and log there);
-    None when there is none."""
-    source = os.path.join(saved_logins, leader, LOCAL_STORAGE_DIR)
-    if not os.path.isdir(source):
-        return None
-    scratch = tempfile.mkdtemp(prefix="bridge-leader-")
+def read_saved_logins(saved_logins, loaded, leader, library):
+    """{account: {"sidebar", "marks"}} from the saved Local Storage of every
+    account but the loaded one ("sidebar" for the leader only). Read from a
+    copy: opening it would write LevelDB's lock and log there."""
+    found = {}
     try:
-        copy = os.path.join(scratch, "leveldb")
-        shutil.copytree(source, copy, ignore=shutil.ignore_patterns("LOCK"))
-        db = LevelDB(copy, library)
-        try:
-            store = _read_local_storage_json(
-                db, LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_SIDEBAR_STORE.encode("ascii"))
-            projects = _read_local_storage_json(
-                db, LOCAL_STORAGE_ORIGIN + (LOCAL_STORAGE_PROJECTS_ORDER + leader).encode("ascii"))
-            presets = read_local_storage_presets(db).get(leader)
-        finally:
-            db.close()
+        names = sorted(os.listdir(saved_logins))
     except OSError:
-        return None
-    finally:
-        shutil.rmtree(scratch, True)
+        return found
+    for name in names:
+        source = os.path.join(saved_logins, name, LOCAL_STORAGE_DIR)
+        account = name.lower()
+        if not is_uuid(account) or account == loaded or not os.path.isdir(source):
+            continue
+        scratch = tempfile.mkdtemp(prefix="bridge-saved-")
+        try:
+            copy = os.path.join(scratch, "leveldb")
+            shutil.copytree(source, copy, ignore=shutil.ignore_patterns("LOCK"))
+            db = LevelDB(copy, library)
+            try:
+                found[account] = {
+                    "sidebar": read_leader_sidebar(db, leader) if account == leader else None,
+                    "marks": read_thread_marks(db, account)}
+            finally:
+                db.close()
+        except (OSError, shutil.Error):
+            continue
+        finally:
+            shutil.rmtree(scratch, True)
+    return found
+
+
+def read_leader_sidebar(db, leader):
+    """What the other accounts take from the leader's Local Storage."""
+    store = _read_local_storage_json(
+        db, LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_SIDEBAR_STORE.encode("ascii"))
+    projects = _read_local_storage_json(
+        db, LOCAL_STORAGE_ORIGIN + (LOCAL_STORAGE_PROJECTS_ORDER + leader).encode("ascii"))
+    presets = read_local_storage_presets(db).get(leader)
+    prefs = _read_local_storage_json(
+        db, LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_EDITOR_PREFS.encode("ascii"))
     state = store.get("state") if store else None
     return {"store": state if isinstance(state, dict) else {},
             "projects": (projects or {}).get("value") if projects else None,
-            "presets": ((presets or {}).get("state") or {}).get("presets")}
+            "presets": ((presets or {}).get("state") or {}).get("presets"),
+            "stars": _read_string_list(db, LOCAL_STORAGE_STARS),
+            "prefs": prefs.get("state") if prefs else None,
+            "settings": {name: stored["value"] for name, stored in (
+                (name, _read_local_storage_json(db, LOCAL_STORAGE_ORIGIN + name.encode("ascii")))
+                for name in LEADER_SETTINGS) if stored and "value" in stored}}
 
 
 def follow_order(leader_items, own_items, key=lambda item: item):
@@ -3398,6 +3453,17 @@ def _scope_sections(state, scope):
     return sections if isinstance(sections, list) else None
 
 
+def sync_scope(db, account, pending_name):
+    """The "<account>/<org>" to mark a claude.ai-synced store with, or None
+    when the window's sync is not plainly this account's."""
+    owner = _read_local_storage_text(db, LOCAL_STORAGE_SYNC_OWNER)
+    org = _read_local_storage_text(db, LOCAL_STORAGE_SYNC_ORG)
+    if owner != account or not org:
+        return None
+    scope = "%s/%s" % (owner, org)
+    return scope if _read_local_storage_text(db, pending_name) in (None, scope) else None
+
+
 def follow_view(db, follower, lead_state, state, leader):
     """(codeSidebarByScope with the leader's view of the built-in sections,
     scope) or None when it already matches, or when the window's sync is not
@@ -3407,10 +3473,7 @@ def follow_view(db, follower, lead_state, state, leader):
     own = _scope_sections(state, scope)
     if lead is None or own is None:
         return None
-    synced = "%s/%s" % (_read_local_storage_text(db, LOCAL_STORAGE_SYNC_OWNER),
-                        _read_local_storage_text(db, LOCAL_STORAGE_SYNC_ORG))
-    pending = _read_local_storage_text(db, LOCAL_STORAGE_SIDEBAR_PENDING)
-    if synced != scope or pending not in (None, scope):
+    if sync_scope(db, follower, LOCAL_STORAGE_SIDEBAR_PENDING) != scope:
         return None
     views = {section.get("id"): section for section in lead if isinstance(section, dict)}
     sections = []
@@ -3480,6 +3543,188 @@ def plan_leader_order(db, follower, leader_data, preset_writes, sidebar_writes,
         if changed:
             sidebar_writes[store_key] = dict(store, state=dict(state, **changed))
     return preset_writes, sidebar_writes
+
+
+def _read_string_list(db, name):
+    text = _read_local_storage_text(db, name)
+    try:
+        value = json.loads(text) if text is not None else None
+    except ValueError:
+        return None
+    return value if (isinstance(value, list)
+                     and all(isinstance(item, str) for item in value)) else None
+
+
+def plan_leader_settings(db, follower, leader_data, writes, now_ms=None):
+    """Adds the leader's starred environments and display settings to writes.
+    A setting the leader never touched keeps this account's value."""
+    stamp = int(time.time() * 1000) if now_ms is None else now_ms
+    stars = leader_data.get("stars")
+    if stars is not None and stars != (_read_string_list(db, LOCAL_STORAGE_STARS) or []):
+        writes[LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_STARS.encode("ascii")] = stars
+    for name, value in (leader_data.get("settings") or {}).items():
+        key = LOCAL_STORAGE_ORIGIN + name.encode("ascii")
+        stored = _read_local_storage_json(db, key)
+        if stored is not False and (not stored or stored.get("value") != value):
+            writes[key] = {"value": value, "tabId": "", "timestamp": stamp}
+    lead = leader_data.get("prefs")
+    key = LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_EDITOR_PREFS.encode("ascii")
+    stored = _read_local_storage_json(db, key)
+    own = stored.get("state") if stored else None
+    if isinstance(lead, dict) and isinstance(own, dict):
+        merged = dict(own, **lead)
+        scope = sync_scope(db, follower, LOCAL_STORAGE_PREFS_PENDING)
+        if merged != own and scope:
+            writes[key] = dict(stored, state=merged)
+            writes[LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_PREFS_PENDING.encode("ascii")] = scope
+
+
+# Unread marks and unsent drafts change all day in whichever account is loaded,
+# so no account leads them: a three-way merge against what each account held
+# after its last sync (state dir "thread-marks.json") carries what one account
+# added (a finished thread, a typed draft) AND what it removed (a thread read, a
+# draft sent) to the others. Only the loaded account's storage is written; the
+# others are read from their saved copies and catch up when they are loaded.
+THREAD_MARKS_FILENAME = "thread-marks.json"
+LOCAL_STORAGE_UNREAD = "epitaxy-unread-v1"
+LOCAL_STORAGE_DRAFT = "composer-draft:epitaxy-"
+LOCAL_STORAGE_DRAFT_IMAGES = "composer-draft-images:epitaxy-"
+UNREAD_KINDS = {"unread": "unreadIds", "marked": "explicitUnreadIds"}
+DELETED = object()  # a Local Storage value to remove
+
+
+def is_local_thread(thread):
+    return (isinstance(thread, str) and thread.startswith("local_")
+            and is_uuid(thread[len("local_"):]))
+
+
+def thread_archived(leaves, thread):
+    """True/False from the thread's record, None when no account has one."""
+    for leaf in leaves:
+        try:
+            with open(os.path.join(leaf, thread + ".json"), "rb") as handle:
+                record = json.loads(handle.read().decode("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict):
+            return bool(record.get("isArchived"))
+    return None
+
+
+def read_thread_marks(db, account):
+    """{"unread": {thread: True}, "marked": {...}, "drafts": {thread: draft}}
+    for local threads, or None when this storage is not plainly the account's
+    (signed out, or wiped): its gaps must not count as threads read."""
+    store = _read_local_storage_json(
+        db, LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_UNREAD.encode("ascii"))
+    state = store.get("state") if store else None
+    if (not isinstance(state, dict)
+            or _read_local_storage_text(db, LOCAL_STORAGE_SYNC_OWNER) != account):
+        return None
+    marks = {kind: {thread: True for thread in state.get(name) or () if is_local_thread(thread)}
+             for kind, name in UNREAD_KINDS.items()}
+    marks["drafts"] = {thread: draft for thread, draft in _read_drafts(db, account)
+                       if draft is not None}
+    return marks
+
+
+def _read_drafts(db, account):
+    """(thread, draft without its owner) pairs; None for a draft that cannot
+    be carried: attachments live outside Local Storage, so only text travels."""
+    prefix = LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_DRAFT.encode("ascii")
+    for key, value in db.items(prefix):
+        thread = key[len(prefix):].decode("latin-1")
+        if not is_local_thread(thread):
+            continue
+        try:
+            draft = json.loads(decode_local_storage(value))
+        except ValueError:
+            draft = None
+        images = LOCAL_STORAGE_DRAFT_IMAGES + thread
+        if (not isinstance(draft, dict) or draft.get("owner") != account
+                or draft.get("files") or draft.get("snippets") or draft.get("readyImageCount")
+                or _read_local_storage_text(db, images) is not None):
+            yield thread, None
+        elif draft.get("text"):
+            yield thread, {name: item for name, item in draft.items() if name != "owner"}
+
+
+def merge_thread_marks(loaded, marks, state, archived):
+    """marks: {account: marks}, with the loaded one. Returns (the loaded
+    account's new marks, new state). Unread marks travel for open threads only,
+    drafts for every thread that still exists."""
+    known = {}
+
+    def travels(kind, thread):
+        if thread not in known:
+            known[thread] = archived(thread)
+        return known[thread] is not None and (kind == "drafts" or not known[thread])
+
+    shared = {kind: dict((state.get("shared") or {}).get(kind) or {})
+              for kind in ("unread", "marked", "drafts")}
+    seen = dict(state.get("accounts") or {})
+    for account in sorted(marks, key=lambda item: (item == loaded, item)):
+        before = seen.get(account) or {}
+        for kind, values in shared.items():
+            old, now = before.get(kind) or {}, marks[account][kind]
+            for thread in old:
+                if thread not in now:
+                    values.pop(thread, None)
+            values.update((thread, value) for thread, value in now.items()
+                          if old.get(thread) != value)
+        seen[account] = marks[account]
+    merged = {}
+    for kind, values in shared.items():
+        shared[kind] = values = {thread: value for thread, value in values.items()
+                                 if travels(kind, thread)}
+        merged[kind] = {thread: values.get(thread, value)
+                        for thread, value in marks[loaded][kind].items()
+                        if thread in values or not travels(kind, thread)}
+        merged[kind].update(values)
+    seen[loaded] = merged
+    return merged, {"shared": shared, "accounts": seen}
+
+
+def plan_thread_marks(db, loaded, saved, state, writes, archived):
+    """Adds the loaded account's unread and draft changes to writes; returns
+    the state to save, or None when its storage is not to be touched."""
+    own = read_thread_marks(db, loaded)
+    if own is None:
+        return None
+    marks = {account: value for account, value in saved.items() if value is not None}
+    marks[loaded] = own
+    fixed = {thread for thread, draft in _read_drafts(db, loaded) if draft is None}
+    merged, state = merge_thread_marks(loaded, marks, state, archived)
+    merged["drafts"] = {thread: draft for thread, draft in merged["drafts"].items()
+                        if thread not in fixed}
+    key = LOCAL_STORAGE_ORIGIN + LOCAL_STORAGE_UNREAD.encode("ascii")
+    if any(merged[kind] != own[kind] for kind in UNREAD_KINDS):
+        store = _read_local_storage_json(db, key)
+        unread = dict(store["state"])
+        for kind, name in UNREAD_KINDS.items():
+            kept = [thread for thread in unread.get(name) or ()
+                    if not is_local_thread(thread) or thread in merged[kind]]
+            unread[name] = follow_order(kept, list(merged[kind]))
+        read = set(own["unread"]) - set(merged["unread"])
+        if isinstance(unread.get("stoppedRuns"), list):
+            unread["stoppedRuns"] = [run for run in unread["stoppedRuns"] if not (
+                isinstance(run, dict) and run.get("sessionId") in read)]
+        writes[key] = dict(store, state=unread)
+    for thread in set(own["drafts"]) | set(merged["drafts"]):
+        draft = merged["drafts"].get(thread)
+        if draft != own["drafts"].get(thread):
+            writes[LOCAL_STORAGE_ORIGIN + (LOCAL_STORAGE_DRAFT + thread).encode("ascii")] = (
+                DELETED if draft is None else dict(draft, owner=loaded))
+    return state
+
+
+def save_thread_marks(state_dir, state):
+    """Private to the user: it holds unsent drafts."""
+    save_state_json(state_dir, THREAD_MARKS_FILENAME, state)
+    try:
+        os.chmod(os.path.join(state_dir, THREAD_MARKS_FILENAME), 0o600)
+    except OSError as error:
+        LOGGER.error("could not restrict %s: %s", THREAD_MARKS_FILENAME, error)
 
 
 def format_local_storage_counts(plan):
