@@ -683,6 +683,15 @@ class LeaderOrderTest(unittest.TestCase):
         self.assertEqual(state["collapsedFamilies"], ["code:s1"])
         self.assertEqual(state["groupByByMode"], {})  # claude.ai syncs this one
 
+    def test_an_environment_the_leader_keeps_open_opens(self):
+        db = self.follower([_env("x", self.base, 1)], ["p1"],
+                           ["project-preset::x", "project-preset::mine"])
+        leader = {"presets": [_env("x", self.base, 1)], "projects": ["p1"],
+                  "store": {"collapsedGroups": []}}
+        _, sidebar = bridge.plan_leader_order(db, B, leader, {}, {})
+        state = sidebar[bridge.LOCAL_STORAGE_ORIGIN + b"dframe-store"]["state"]
+        self.assertEqual(state["collapsedGroups"], ["project-preset::mine"])
+
     def test_a_follower_already_in_order_gets_nothing(self):
         db = self.follower([_env("x", self.base, 1)], ["p1"], ["project-p1"])
         leader = {"presets": [_env("x", self.base, 1)], "projects": ["p1"],

@@ -3405,7 +3405,10 @@ def plan_leader_order(db, follower, leader_data, preset_writes, sidebar_writes,
             mine = state.get(name) if isinstance(state.get(name), list) else []
             if name == "collapsedGroups" and isinstance(leader_projects, list):
                 # A group the leader has never listed keeps this account's state.
+                # Its environments count: one never dragged is in no order.
                 known = {"project-" + item for item in leader_projects}
+                known.update("project-preset::%s" % preset.get("id")
+                             for preset in leader_presets or () if isinstance(preset, dict))
                 value = follow_order(value, [g for g in mine if g not in known])
             if value != mine:
                 changed[name] = value
