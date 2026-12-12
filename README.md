@@ -315,9 +315,12 @@ swap), its folder/project groups, environments and collapsed groups/rows are
 put in the leader's order, read from the leader's saved Local Storage
 (`~/.claude-desktop-accounts/accounts/<uuid>/Local Storage`, or
 `"saved_logins"` in the same file). What only the other account has keeps its
-place after the leader's. Grouping, sort and sections are synced per org with
-claude.ai and the server copy wins on load, so set those in the app (the
-sidebar's Group and sort menu) in each account.
+place after the leader's. How Pinned, Scheduled and the session list are
+grouped, sorted, shown and collapsed follows too. claude.ai keeps a copy of
+those per org that wins on load, so the bridge also sets the mark the app uses
+for an edit not uploaded yet (`ccd-sync-pending:ccd/dframe-store`): the window
+then keeps the local sidebar and uploads it. A sidebar edit made for that org
+on another computer and not yet seen here is overwritten in that case.
 
 The leaf folders follow the scheduled-tasks rule: the loaded account's folders
 wait until the app quits. `claude_desktop_config.json` and

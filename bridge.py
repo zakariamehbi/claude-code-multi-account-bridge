@@ -3208,7 +3208,7 @@ def sync_local_storage_presets(user_data, state_dir, execute=False, app_running=
             leader_data = read_leader_local_storage(saved_logins, leader, library)
             if leader_data:
                 writes, sidebar = plan_leader_order(db, follower, leader_data,
-                                                    writes, sidebar)
+                                                    writes, sidebar, leader=leader)
         plan = LocalStoragePlan(len(stored), len(writes) + len(sidebar), False, None)
         if execute and (writes or sidebar):
             paths = [os.path.join(directory, name) for name in os.listdir(directory)
@@ -3221,7 +3221,9 @@ def sync_local_storage_presets(user_data, state_dir, execute=False, app_running=
                 text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
                 db.put(prefix + account.encode("ascii"), encode_local_storage(text))
             for key, value in sorted(sidebar.items()):
-                text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                # A plain string is stored as it is (the app's sync mark).
+                text = value if isinstance(value, str) else json.dumps(
+                    value, ensure_ascii=False, separators=(",", ":"))
                 db.put(key, encode_local_storage(text))
             backup = backup.path
     finally:
@@ -3308,12 +3310,22 @@ def plan_local_storage_projects(db, leaves, projects, now_ms=None):
 #   - the folder/project groups ("LSS-persisted.code-projects-order.<account>"),
 #   - the environments (the "persisted.ccd-session-presets.<account>" list),
 #   - which groups and nested rows are collapsed (dframe-store state).
-# The rest of dframe-store (grouping, sort, sections) is synced per org with
-# claude.ai and the server copy wins on load, so it is set in the app instead.
+#   - how Pinned, Scheduled and the session list are grouped, sorted, shown and
+#     collapsed (dframe-store codeSidebarByScope).
+# That last one is also synced per org with claude.ai, and on load the server
+# copy wins unless the window marked the store as changed and not uploaded yet:
+# "ccd-sync-pending:ccd/dframe-store" = "<account>/<org>", what the app itself
+# writes when an edit has not reached claude.ai. With the mark the window keeps
+# the local store and uploads it (read from the app's bundle, 2026-12-12).
 SIDEBAR_LEADER_FILENAME = "sidebar-leader.json"
 SAVED_LOGINS_DIR = os.path.expanduser("~/.claude-desktop-accounts/accounts")
 LOCAL_STORAGE_PROJECTS_ORDER = "LSS-persisted.code-projects-order."
 LEADER_STORE_KEYS = ("collapsedGroups", "openedGroups", "collapsedFamilies")
+LEADER_SECTIONS = ("pinned", "routines", "sessions")
+LEADER_VIEW_KEYS = ("groupBy", "sortBy", "ascending", "show", "collapsed")
+LOCAL_STORAGE_SYNC_OWNER = "ccd-sync-owner"
+LOCAL_STORAGE_SYNC_ORG = "ccd-sync-org"
+LOCAL_STORAGE_SIDEBAR_PENDING = "ccd-sync-pending:ccd/" + LOCAL_STORAGE_SIDEBAR_STORE
 
 
 def sidebar_leader(state_dir):
@@ -3367,8 +3379,56 @@ def follow_order(leader_items, own_items, key=lambda item: item):
     return list(leader_items) + [item for item in own_items if key(item) not in seen]
 
 
+def _read_local_storage_text(db, name):
+    key = LOCAL_STORAGE_ORIGIN + name.encode("ascii")
+    return next((decode_local_storage(value) for found, value in db.items(key)
+                 if found == key), None)
+
+
+def _sidebar_scope(state, account):
+    """The "<account>/<org>" sidebar the window last showed this account."""
+    scope = state.get("lastSidebarScopeKey")
+    return (scope if isinstance(scope, str) and scope.startswith(account + "/")
+            else None)
+
+
+def _scope_sections(state, scope):
+    entry = (state.get("codeSidebarByScope") or {}).get(scope)
+    sections = entry.get("sections") if isinstance(entry, dict) else None
+    return sections if isinstance(sections, list) else None
+
+
+def follow_view(db, follower, lead_state, state, leader):
+    """(codeSidebarByScope with the leader's view of the built-in sections,
+    scope) or None when it already matches, or when the window's sync is not
+    plainly this account's, where the app would drop or misfile the change."""
+    scope = _sidebar_scope(state, follower)
+    lead = _scope_sections(lead_state, _sidebar_scope(lead_state, leader))
+    own = _scope_sections(state, scope)
+    if lead is None or own is None:
+        return None
+    synced = "%s/%s" % (_read_local_storage_text(db, LOCAL_STORAGE_SYNC_OWNER),
+                        _read_local_storage_text(db, LOCAL_STORAGE_SYNC_ORG))
+    pending = _read_local_storage_text(db, LOCAL_STORAGE_SIDEBAR_PENDING)
+    if synced != scope or pending not in (None, scope):
+        return None
+    views = {section.get("id"): section for section in lead if isinstance(section, dict)}
+    sections = []
+    for section in own:
+        view = views.get(section.get("id")) if isinstance(section, dict) else None
+        if view is not None and section["id"] in LEADER_SECTIONS:
+            section = {key: value for key, value in section.items()
+                       if key not in LEADER_VIEW_KEYS}
+            section.update((key, view[key]) for key in LEADER_VIEW_KEYS if key in view)
+        sections.append(section)
+    if sections == own:
+        return None
+    by_scope = state["codeSidebarByScope"]
+    return dict(by_scope, **{scope: dict(by_scope[scope], sections=sections)}), scope
+
+
 def plan_leader_order(db, follower, leader_data, preset_writes, sidebar_writes,
-                      folder_exists=local_folder_exists, now_ms=None):
+                      folder_exists=local_folder_exists, now_ms=None, leader=None):
     """Adds to preset_writes ({account: value}) and sidebar_writes ({key:
     value}) what makes the follower's sidebar take the leader's order."""
     stamp = int(time.time() * 1000) if now_ms is None else now_ms
@@ -3412,6 +3472,11 @@ def plan_leader_order(db, follower, leader_data, preset_writes, sidebar_writes,
                 value = follow_order(value, [g for g in mine if g not in known])
             if value != mine:
                 changed[name] = value
+        view = follow_view(db, follower, lead_state, state, leader) if leader else None
+        if view is not None:
+            changed["codeSidebarByScope"], scope = view
+            sidebar_writes[LOCAL_STORAGE_ORIGIN
+                           + LOCAL_STORAGE_SIDEBAR_PENDING.encode("ascii")] = scope
         if changed:
             sidebar_writes[store_key] = dict(store, state=dict(state, **changed))
     return preset_writes, sidebar_writes

@@ -641,7 +641,8 @@ class _FakeLocalStorage(object):
 
     def __init__(self, values):
         self.values = {bridge.LOCAL_STORAGE_ORIGIN + key.encode(): bridge.encode_local_storage(
-            json.dumps(value)) for key, value in values.items()}
+            value if isinstance(value, str) else json.dumps(value))
+            for key, value in values.items()}
 
     def items(self, prefix):
         for key in sorted(self.values):
@@ -697,6 +698,45 @@ class LeaderOrderTest(unittest.TestCase):
         leader = {"presets": [_env("x", self.base, 1)], "projects": ["p1"],
                   "store": {"collapsedGroups": ["project-p1"]}}
         self.assertEqual(bridge.plan_leader_order(db, B, leader, {}, {}), ({}, {}))
+
+    def view_case(self, org="org2", **extra):
+        """(follower storage, leader data): claude1 groups by environment."""
+        def state(account, org, group, **more):
+            sections = [{"id": "routines", "order": 0, "collapsed": False},
+                        dict({"id": "sessions", "order": 2, "shown": True}, **group)]
+            sections[1:1] = more.get("manual", [])
+            return {"lastSidebarScopeKey": account + "/" + org, "codeSidebarByScope": {
+                account + "/" + org: {"prefsSeeded": True, "sections": sections}}}
+        manual = [{"id": "cg-1", "order": 1, "members": ["code:local_1"]}]
+        values = {bridge.LOCAL_STORAGE_SIDEBAR_STORE: {"version": 1, "state": state(
+                      B, "org2", {"groupBy": "folder", "sortBy": "alpha"}, manual=manual)},
+                  bridge.LOCAL_STORAGE_SYNC_OWNER: B, bridge.LOCAL_STORAGE_SYNC_ORG: org}
+        values.update(extra)
+        return _FakeLocalStorage(values), {
+            "store": state(A, "org1", {"groupBy": "savedEnvironment"})}
+
+    def test_grouping_follows_the_leader_and_is_marked_for_upload(self):
+        db, data = self.view_case()
+        _, writes = bridge.plan_leader_order(db, B, data, {}, {}, leader=A)
+
+        pending = bridge.LOCAL_STORAGE_ORIGIN + bridge.LOCAL_STORAGE_SIDEBAR_PENDING.encode()
+        self.assertEqual(writes[pending], B + "/org2")
+        store = writes[bridge.LOCAL_STORAGE_ORIGIN + b"dframe-store"]
+        entry = store["state"]["codeSidebarByScope"][B + "/org2"]
+        self.assertEqual([s["id"] for s in entry["sections"]], ["routines", "cg-1", "sessions"])
+        self.assertEqual(entry["sections"][2], {
+            "id": "sessions", "order": 2, "shown": True, "groupBy": "savedEnvironment"})
+        self.assertTrue(entry["prefsSeeded"])
+
+        db.values.update({key: bridge.encode_local_storage(
+            value if isinstance(value, str) else json.dumps(value))
+            for key, value in writes.items()})
+        self.assertEqual(bridge.plan_leader_order(db, B, data, {}, {}, leader=A), ({}, {}))
+
+    def test_grouping_waits_when_the_windows_sync_is_not_this_accounts(self):
+        for db, data in (self.view_case(org="other"), self.view_case(
+                **{bridge.LOCAL_STORAGE_SIDEBAR_PENDING: A + "/org1"})):
+            self.assertEqual(bridge.plan_leader_order(db, B, data, {}, {}, leader=A), ({}, {}))
 
     def test_no_leader_file_means_no_leader(self):
         self.assertEqual(bridge.sidebar_leader(self.base), (None, None))
