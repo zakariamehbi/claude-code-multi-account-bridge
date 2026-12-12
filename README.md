@@ -147,53 +147,14 @@ python3 bridge.py status            # ... says whether it is loaded
 python3 bridge.py uninstall-agent   # unload it and delete the plist
 ```
 
-claude.ai Projects live on the server, in the org of the account that made
-them, so another account never sees them. The sessions a project starts on this
-Mac do reach every leaf (`remoteControlSpawn.projectThreadChild`), and each
-one's CLI transcript (`~/.claude/projects/<folder>/<cliSessionId>.jsonl`) names
-its project (`<project id="chan_…">`, `Project: "<name>"`). So every project
-becomes a manual sidebar section with that name, holding its sessions, in every
-account/org: in `claude_desktop_config.json` and in the window's Local
-Storage, both only while the app is quit. The window's own store
-(`dframe-store`: `codeSidebarByScope`, `customGroupsByScope`) wins over its
-`LSS-persisted.dframe-*` copies and the config on load, so all three get it.
-The signed-in org's sidebar is also synced to claude.ai
-(`/api/claude_code/organizations/<org>/user_settings`) and the server copy
-wins there, so for that org make the sections in the app (sidebar tools or
-by hand) with the project's exact name: the mirror reuses a manual section
-with that name instead of adding its own.
-
-The sidebar hides a project's sessions (`remoteControlSpawn.projectThreadChild`)
-because claude.ai lists them under the project. Only the org that has the
-project keeps that mark; every other org's copy of the record drops it, so the
-sessions show (and fill the mirrored sections) there. Which org a project
-session belongs to is kept in `project-thread-homes.json` in the state dir.
-
-Outside the project's org a project session is also titled like its claude.ai
-thread (its own session's title, else that of the session that spawned it),
-with the project's emoji in front; the sections carry the emoji too. A title
-typed in the app (`titleSource: "user"`) is kept. In the state dir:
-
-- `project-emojis.json`: `{project id: emoji}`; a project not listed gets one
-  from a fixed palette.
-- `project-thread-titles.json`: `{claude.ai session id: title}` of every
-  thread's session. Only a browser signed in to the project's account can read
-  them (`GET /v1/code/channels/<project id>/threads`, `bound_sessions[].title`),
-  so refresh it from there when new threads appear; until then a new session
-  keeps its own title, with the emoji in front.
-
-When one thread handed out several jobs (each its own local session), its
-sessions lead with a job label, `🌱 Enable FinanceKit · Fix production audit
-findings`: from `project-job-labels.json` (`{session id: label}`) if set, else
-the first words of the coordinator's note that started the session.
-
-Rename the app-made sections (see above) when an emoji changes, before the
-bridge next runs with the app quit, or it adds sections under the new name. The section id is derived from the project id, and its name follows the
-project's newest session. A session you file elsewhere stays there;
-a mirrored section you delete comes back while its project has sessions. What
-each session belongs to never changes, so it is read once and kept in
-`project-threads.json` in the state directory; a project session that never
-ran (no `cliSessionId`) has no transcript and stays unfiled.
+claude.ai Projects are not synced. They live on the server, with the account
+that made them, and so do the sessions a project starts on this Mac
+(`remoteControlSpawn.projectThreadChild`): the bridge never copies, updates or
+deletes one across accounts, nor carries its unread marks and drafts. Earlier
+versions did, and dropped the mark in the copies, so the id of every project
+session seen is kept in `project-thread-homes.json` in the state dir. Copies
+they left behind stay as they are; deleting one leaves the original alone. The
+sidebar sections they mirrored are taken out, while the app is quit.
 
 `install-agent` writes
 `~/Library/LaunchAgents/com.claude-code-multi-account-bridge.plist` with
@@ -301,7 +262,7 @@ per-account state that is yours rather than the server's:
 | The Cowork tree | `local-agent-mode-sessions/<account>/<org>/` | the same records, tombstones, scheduled tasks and folders, when the tree exists |
 | Sidebar sections (pinned, routines, grouping, collapsed) | `claude_desktop_config.json` `dframe-code-sections` | one layout for every account/org |
 | Which section each session is filed under | `claude_desktop_config.json` `dframe-group-scopes` | one filing for every account/org |
-| claude.ai Projects (beta) | sessions a project started, named by their CLI transcript | one sidebar section per project in every account/org (see below) |
+| claude.ai Projects (beta) | the sessions a project started | not synced (see above) |
 | Per-account UI flags and Cowork model fallback | `claude_desktop_config.json` | per key |
 | Session presets (environments) | `ccd-session-presets.json` | union by `id`, newest `lastUsedAt` wins; written while the app runs; a delete stays in its account (delete it in each) |
 | MCP tool toggles | `mcp-user-tool-toggles.json` | merged as a set; removals carry across |
